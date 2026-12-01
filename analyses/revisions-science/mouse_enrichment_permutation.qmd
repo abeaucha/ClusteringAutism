@@ -131,7 +131,6 @@ output_dir <- file.path("outputs", "mouse_enrichment_permutation")
 if (!dir.exists(output_dir)) {dir.create(output_dir, recursive = TRUE)}
 ```
 
-
 # Import
 
 ```{r import-reactome-hierarchy}
@@ -462,7 +461,6 @@ pdf(file = outfile,
 print(plt_null_pvals)
 invisible(dev.off())
 ```
-
 
 ## Plot: Comparison of q-values between permutation and hypergeometric
 
@@ -1626,7 +1624,7 @@ df_clusters_long <- df_clusters_long |>
   left_join(df_mouse_cluster_labels, by = "cluster_id")
 ```
 
-```{r}
+```{r functions}
 #' Integrate a curve
 #'
 #' @param y (numeric vector) Function values to integrate
@@ -1736,7 +1734,7 @@ compute_enrichment_auc_stats <- function(cluster_stream, enrichment,
 }
 ```
 
-```{r}
+```{r cluster-stream-defs}
 # List of stream cluster IDs based on "new" labels
 list_cluster_streams_new_ids <- list(
   "seagreen2" = c("2-1", "3-3", "4-1", "5-2", "6-3", "7-4", "8-4", "9-4", "10-4"),
@@ -1752,12 +1750,10 @@ list_cluster_streams_ids <- map(.x = list_cluster_streams_new_ids,
                                 mapping = df_mouse_cluster_labels)
 ```
 
+## Enrichment curve AUCs, permutation p-values, and FDR correction
 
-## Analysis of synaptic-immune stream
-
-### Compute enrichment curve AUCs and p-values
-
-```{r}
+```{r compute-raw-auc-stats}
+# Create a pathway filter based on complete cases and pathways to keep
 idx_complete <- complete.cases(mat_E_all)
 idx_pathways_keep <- rownames(mat_E_all) %in% pathway_ids_keep
 idx_pathways <- idx_complete & idx_pathways_keep
@@ -1778,10 +1774,13 @@ list_enrichment_auc_stats <- map(.x = list_cluster_streams_ids,
 list_enrichment_auc_stats <- list_enrichment_auc_stats |> 
   map(.f = function(x) {x[idx_pathways,]}) |> 
   map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+# Filter for desired pathways
+list_cluster_streams_E <- list_cluster_streams_E |> 
+  map(.f = function(x) {x[idx_pathways,]}) 
 ```
 
-
-```{r}
+```{r compute-norm-auc-stats}
 # Normalize the enrichment curves for each stream
 list_cluster_streams_E_norm <- map(.x = list_cluster_streams_E, 
                                    .f = normalize_stream_enrichment)
@@ -1799,225 +1798,322 @@ list_enrichment_auc_stats_norm <- list_enrichment_auc_stats_norm |>
   map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
 ```
 
+### Plot: Permutation p-values vs AUC
 
+Here we examine how the nominal p-values related to the AUCs across the different streams. FDR-adjusted significance is indicated at 10%.
 
+```{r plt-auc-pvals}
+# Combine raw AUC stats
+df_auc_stats <- bind_rows(list_enrichment_auc_stats, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1)
 
+# Combine norm AUC stats
+df_auc_stats_norm <- bind_rows(list_enrichment_auc_stats_norm, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1)
 
-
-```{r}
-# Extract cluster stream for synaptic group
-stream_colour <- "seagreen2"
-cluster_group_ids_new <- list_cluster_streams[[stream_colour]]
-
-# Get original cluster labels for synaptic stream
-cluster_group_ids <- df_mouse_cluster_labels |> 
-  filter(cluster_id_new %in% cluster_group_ids_new) |> 
-  pull(cluster_id)
-
-# Filter enrichment data for cluster stream
-df_enrichment_cluster_stream <- df_compare_nulls |> 
-  select(ID, Name, cluster_id_new, cluster_id, nk, k, E) |> 
-  filter(cluster_id_new %in% cluster_group_ids_new)
-
-# Get enrichment at nk = 2
-df_enrichment_cluster_stream_nk2 <- df_enrichment_cluster_stream |> 
-  filter(nk == 2) |> 
-  select(ID, E0 = E)
-
-# Normalize enrichment values using enrichment at nk = 2
-df_enrichment_cluster_stream <- df_enrichment_cluster_stream |> 
-  left_join(df_enrichment_cluster_stream_nk2, by = "ID") |> 
-  mutate(E_norm = E - E0)
-```
-
-
-
-#### Enrichment normalized to nk = 2
-
-```{r}
-# Compute enrichment integrals for all pathways
-enrichment_cluster_stream_auc <- integrate_enrichment_curves(
-  x = mat_E_all, 
-  cluster_stream = cluster_group_ids
-)
-
-# Compute empirical p-values for enrichment integrals
-enrichment_cluster_stream_auc_pvals <- compute_batched_pvalues(
-  x = mat_E_all, 
-  batch_files = df_permutation_files$file[1], 
-  transform = integrate_enrichment_curves, 
-  cluster_stream = cluster_group_ids
-)
-
-# Filter enrichment integrals and p-values for desired pathways
-enrichment_cluster_stream_auc <- enrichment_cluster_stream_auc[idx_pathways]
-enrichment_cluster_stream_auc_pvals <- enrichment_cluster_stream_auc_pvals[idx_pathways]
-
-# Filter enrichment integrals and p-values for complete data 
-idx_complete <- !is.na(enrichment_cluster_stream_auc)
-enrichment_cluster_stream_auc <- enrichment_cluster_stream_auc[idx_complete]
-enrichment_cluster_stream_auc_pvals <- enrichment_cluster_stream_auc_pvals[idx_complete]
-
-# Join enrichment integrals and p-values data
-df_enrichment_cluster_stream_auc <- inner_join(
-  enrichment_cluster_stream_auc |> 
-    enframe(name = "ID", value = "AUC"),
-  enrichment_cluster_stream_auc_pvals |> 
-    enframe(name = "ID", value = "p.value"),
-  by = "ID"
-)
-
-df_enrichment_cluster_stream_auc <- df_enrichment_cluster_stream_auc |> 
-  left_join(select(df_reactome, ID = IDBader, Name),
-            by = "ID")
-
-df_enrichment_cluster_stream_auc <- df_enrichment_cluster_stream_auc |> 
-  mutate(q.value = p.adjust(p.value, method = "fdr"))  
-```
-
-#### Enrichment un-normalized
-
-```{r}
-# Compute enrichment integrals for all pathways
-enrichment_cluster_stream_auc_unnormed <- integrate_enrichment_curves(
-  x = mat_E_all, 
-  cluster_stream = cluster_group_ids,
-  normalize = FALSE
-)
-
-# Compute empirical p-values for enrichment integrals
-enrichment_cluster_stream_auc_unnormed_pvals <- compute_batched_pvalues(
-  x = mat_E_all, 
-  batch_files = df_permutation_files$file[1], 
-  transform = integrate_enrichment_curves, 
-  cluster_stream = cluster_group_ids,
-  normalize = FALSE
-)
-
-# Filter enrichment integrals and p-values for desired pathways
-enrichment_cluster_stream_auc_unnormed <- enrichment_cluster_stream_auc_unnormed[idx_pathways]
-enrichment_cluster_stream_auc_unnormed_pvals <- enrichment_cluster_stream_auc_unnormed_pvals[idx_pathways]
-
-# Filter enrichment integrals and p-values for complete data 
-idx_complete <- !is.na(enrichment_cluster_stream_auc_unnormed)
-enrichment_cluster_stream_auc_unnormed <- enrichment_cluster_stream_auc_unnormed[idx_complete]
-enrichment_cluster_stream_auc_unnormed_pvals <- enrichment_cluster_stream_auc_unnormed_pvals[idx_complete]
-
-# Join enrichment integrals and p-values data
-df_enrichment_cluster_stream_auc_unnormed <- inner_join(
-  enrichment_cluster_stream_auc_unnormed |> 
-    enframe(name = "ID", value = "AUC"),
-  enrichment_cluster_stream_auc_unnormed_pvals |> 
-    enframe(name = "ID", value = "p.value"),
-  by = "ID"
-)
-
-df_enrichment_cluster_stream_auc_unnormed <- df_enrichment_cluster_stream_auc_unnormed |> 
-  left_join(select(df_reactome, ID = IDBader, Name),
-            by = "ID")
-
-df_enrichment_cluster_stream_auc_unnormed <- df_enrichment_cluster_stream_auc_unnormed |> 
-  mutate(q.value = p.adjust(p.value, method = "fdr"))  
-```
-
-#### Comparison of norm vs. not
-
-```{r}
-df_auc_pval_compare <- inner_join(
-df_enrichment_cluster_stream_auc |> 
-  select(ID, p.value.norm = p.value, q.value.norm = q.value),
-df_enrichment_cluster_stream_auc_unnormed |> 
-  select(ID, p.value.unnorm = p.value, q.value.unnorm = q.value),
-by = "ID"
-)
-
-ggplot(df_auc_pval_compare, 
-       aes(x = -log10(p.value.norm), y = -log10(p.value.unnorm))) +
-  geom_point() +
-    geom_vline(xintercept = -log10(0.05), col = "red") + 
-  geom_hline(yintercept = -log10(0.05), col = "red") +
-  coord_equal(xlim = c(0, 3), ylim = c(0,3)) + 
-  labs(x = "Normalized p-value (-log10)",
-       y = "Un-normalized p-value (-log10)") + 
-  theme_bw()
-```
-
-```{r}
-df_enrichment_cluster_stream_auc |> 
-  pull(q.value) |> 
-  min()
-```
-
-```{r}
-df_enrichment_cluster_stream_auc_unnormed |> 
-  pull(q.value) |> 
-  min()
-```
-
-
-### Plot: Normalized enrichment curves for all pathways
-
-Plot normalized enrichment curves and AUC values for all pathways for the synaptic stream
-
-```{r}
-df_auc_plot <- df_enrichment_cluster_stream |> 
-  left_join(df_enrichment_cluster_stream_auc, by = c("ID", "Name")) |> 
-  mutate(significant = p.value < 0.05)
-
-plt1 <- ggplot(arrange(df_auc_plot, significant), 
-       aes(x = nk, y = E_norm, group = Name, 
-           colour = significant, alpha = significant)) + 
-  geom_line() + 
-  # geom_point() +
-  labs(y = "E - E0", title = "Synaptic-Immune cluster stream") +
-  # labs(y = "E - E0", title = "MAPK-WNT cluster stream") +
-  # labs(y = "E - E0", title = "Transcription cluster stream") +
-  # labs(y = "E - E0", title = "Androgen cluster stream") +
-  scale_x_continuous(breaks = seq(0, 10, 1)) + 
-  scale_colour_manual(values = c("grey70", stream_colour), guide = "none") +
-  scale_alpha_manual(values = c(0.2, 0.5), guide = "none") +
-  labs(x = "Cluster solution (nk)",
-       y = "E - E(nk = 2)") +
+# Plot raw AUC vs p-values
+plt_auc_pvals <- ggplot(df_auc_stats, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
   theme_bw() +
-  theme(panel.grid.minor.x = element_blank())
+  theme(panel.grid.minor = element_blank())
 
-plt2 <- ggplot(df_enrichment_cluster_stream_auc |> 
-  mutate(significant = p.value < 0.05),  
-       aes(x = AUC, y = -log10(p.value), fill = significant)) + 
-  geom_point(shape = 21) +
-  geom_hline(yintercept = -log10(0.05), col = "red") +
-  scale_fill_manual(values = c("grey70", stream_colour), guide = "none") +
-  theme_bw()
+# Plot norm AUC vs p-values
+plt_auc_pvals_norm <- ggplot(df_auc_stats_norm, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
 
-plt_synaptic <- (plt1 | plt2) +
-  plot_layout(widths = c(0.6, 0.4))
+pw_auc_pvals <- (plt_auc_pvals / plt_auc_pvals_norm) +
+  plot_annotation(caption = "Solid coloured points: q < 0.1")
 
-outfile <- paste0("cluster_stream_", stream_colour, "_all_pathways.pdf")
+outfile <- "cluster_streams_auc_pvals.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
     width = unit(10, "in"),
-    height = unit(5, "in"))
-print(plt_synaptic)
+    height = unit(6, "in"))
+print(pw_auc_pvals)
 invisible(dev.off())
 ```
 
-```{r}
-df_enrichment_cluster_stream_auc |> 
-  mutate(q.value = p.adjust(p.value, method = "fdr")) |> 
-  filter(p.value < 0.05) |> 
-  select(Name, AUC, p.value, q.value) |> 
-  arrange(p.value) 
+### Plot: Permutation q-values vs p-values
+
+Here we examine the relationship between q-values and p-values for raw and normalized enrichment curve AUCs
+
+```{r plt-auc-pvals-qvals}
+plt_pvals_qvals <- ggplot(df_auc_stats, 
+                          aes(x = -log10(p.value), y = -log10(q.value),
+                              col = stream, group = stream)) + 
+  geom_line() +
+  geom_point() +
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "-log10(p-value)", 
+       y = "-log10(q-value)",
+       title = "Un-normalized") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_pvals_qvals_norm <- ggplot(df_auc_stats_norm, 
+                               aes(x = -log10(p.value), y = -log10(q.value),
+                                   col = stream, group = stream)) + 
+  geom_line() +
+  geom_point() +
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "-log10(p-value)", 
+       y = "-log10(q-value)",
+       title = "Normalized to nk = 2") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_pvals_qvals <- (plt_pvals_qvals | plt_pvals_qvals_norm) +
+  plot_annotation(title = "Enrichment curve AUC p-values and q-values")
+
+outfile <- "cluster_streams_pvals_qvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(pw_pvals_qvals)
+invisible(dev.off())
 ```
 
-### Import enrichment AUC nulls
+### Plot: p-values for raw vs normalized enrichment curves
 
-#### Normalized to nk = 2
+Here we directly compare the p-values between raw and normalized enrichment curve AUCs
 
-```{r import-auc-nulls}
-# Get complete cases
-idx_complete <- complete.cases(mat_E)
-mat_E_complete <- mat_E[idx_complete,]
+```{r plt-pvals-raw-norm}
+plt_norm_raw_pvals <- inner_join(
+  df_auc_stats |> 
+    select(ID, stream, p.value.raw = p.value),
+  df_auc_stats_norm |> 
+    select(ID, stream, p.value.norm = p.value),
+  by = c("ID", "stream")
+) |> 
+  ggplot(aes(x = -log10(p.value.raw), y = -log10(p.value.norm),
+             col = stream)) +
+  geom_point(size = 0.3) +
+  annotate(geom = "segment", x = 0, y = 0, xend = 3, yend = 3, col = "grey70") +
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids)) + 
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) + 
+  scale_x_continuous(breaks = c(0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.3, 2, 3)) +
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Un-normalized AUC p-values (-log10)",
+       y = "Normalized AUC p-values (-log10)",
+       title = "Comparison of AUC p-values between normalized and raw enrichment curves") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
 
+outfile <- "cluster_streams_norm_vs_raw_pvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(3, "in"))
+print(plt_norm_raw_pvals)
+invisible(dev.off())
+```
+
+### Table:
+
+Here we examine the number of significant pathways in each cluster stream, both in terms of nominal and FDR-adjusted p-values.
+
+```{r tally-auc-pvals-qvals}
+tally_significant_pathways <- function(x, column = "p.value", alpha = 0.05) {
+  sum(x[[column]] < alpha)
+}
+
+map_dbl(.x = list_enrichment_auc_stats,
+        .f = tally_significant_pathways, 
+        column = "p.value") |> 
+  enframe(name = "stream", value = "p_significant_raw") |> 
+  left_join(map_dbl(.x = list_enrichment_auc_stats_norm,
+                    .f = tally_significant_pathways, 
+                    column = "p.value") |> 
+              enframe(name = "stream", value = "p_significant_norm"),
+            by = "stream") |> 
+  left_join(map_dbl(.x = list_enrichment_auc_stats,
+                    .f = tally_significant_pathways, 
+                    column = "q.value") |> 
+              enframe(name = "stream", value = "q_significant_raw"),
+            by = "stream") |> 
+  left_join(map_dbl(.x = list_enrichment_auc_stats_norm,
+                    .f = tally_significant_pathways, 
+                    column = "q.value") |> 
+              enframe(name = "stream", value = "q_significant_norm"),
+            by = "stream") 
+```
+
+### Plot: Normalized enrichment curves for all pathways
+
+Plot normalized enrichment curves and AUC values for all pathways for each cluster stream
+
+```{r plt-enrichment-curves}
+plot_cluster_stream_enrichment <- function(stream, enrichment, stats) {
+  
+  plt_stream_E_curve <- enrichment[[stream]] |> 
+    as_tibble(rownames = "ID") |> 
+    pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "E") |> 
+    separate(col = "cluster_id", into = c("nk", "k"), sep = "-") |> 
+    mutate(nk = as.integer(nk)) |> 
+    left_join(mutate(stats[[stream]], significant = p.value < 0.05)
+              , by = "ID") |> 
+    ggplot(aes(x = nk, y = E, group = ID, 
+               colour = significant, alpha = significant)) + 
+    geom_line() + 
+    scale_x_continuous(breaks = seq(0, 10, 1)) + 
+    scale_colour_manual(values = c("grey70", stream), guide = "none") +
+    scale_alpha_manual(values = c(0.2, 0.5), guide = "none") +
+    labs(x = "Cluster solution (nk)",
+         y = "E - E(nk = 2)",
+         title = paste0("Enrichment curves and stats for ", stream, " cluster stream")) +
+    theme_bw() +
+    theme(panel.grid.minor.x = element_blank())
+  
+  plt_stream_AUC <- stats[[stream]] |> 
+    mutate(stats[[stream]], significant = p.value < 0.05) |> 
+    ggplot(aes(x = AUC, y = -log10(p.value), fill = significant)) + 
+    geom_point(shape = 21) +
+    geom_hline(yintercept = -log10(0.05), col = "red") +
+    coord_cartesian(ylim = c(0, 3)) + 
+    scale_fill_manual(values = c("grey70", stream), guide = "none") +
+    scale_y_continuous(breaks = c(0, 1.3, 2, 3)) +
+    labs(y = "-log10(p-value)") + 
+    theme_bw() +
+    theme(panel.grid.minor = element_blank())
+  
+  plt_stream <- (plt_stream_E_curve | plt_stream_AUC) +
+    plot_layout(widths = c(0.6, 0.4))
+  
+  outfile <- paste0("cluster_stream_", stream, "_all_pathways.pdf")
+  outfile <- file.path(output_dir, outfile)
+  pdf(file = outfile,
+      width = unit(10, "in"),
+      height = unit(5, "in"))
+  print(plt_stream)
+  invisible(dev.off())
+  
+}
+
+out <- map(.x = names(list_cluster_streams_E_norm),
+           .f = plot_cluster_stream_enrichment,
+           enrichment = list_cluster_streams_E_norm, 
+           stats = list_enrichment_auc_stats_norm)
+
+```
+
+## Enrichment curves etc. for PCA pathway subset
+
+```{r filter-pathway-subset}
+# Filter for PCA pathway subset
+idx_pathway_subset <- rownames(list_cluster_streams_E[[1]]) %in% df_pathway_subset$ID
+
+# Subset cluster stream pathways for PCA subset
+list_cluster_streams_E_subset <- map(.x = list_cluster_streams_E, 
+                                     .f = function(x) {x[idx_pathway_subset,]})
+
+# Filter for pathway subset and apply FDR correction
+list_enrichment_auc_stats_subset <- list_enrichment_auc_stats |> 
+  map(.f = function(x) {x[idx_pathway_subset,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+
+# Subset cluster stream pathways for PCA subset
+list_cluster_streams_E_norm_subset <- map(.x = list_cluster_streams_E_norm, 
+                                          .f = function(x) {x[idx_pathway_subset,]})
+
+# Filter for desired pathways and apply FDR correction
+list_enrichment_auc_stats_norm_subset <- list_enrichment_auc_stats_norm |> 
+  map(.f = function(x) {x[idx_pathway_subset,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+```
+
+### Plot: Permutation p-values vs AUC
+
+```{r plt-auc-pvals-subset}
+df_auc_stats_subset <- bind_rows(list_enrichment_auc_stats_subset, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1) 
+
+df_auc_stats_norm_subset <- bind_rows(list_enrichment_auc_stats_norm_subset, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1)
+
+plt_auc_pvals_subset <- ggplot(df_auc_stats_subset, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80", size = 2) +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_auc_pvals_norm_subset <- ggplot(df_auc_stats_norm_subset, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80", size = 2) +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_subset <- (plt_auc_pvals_subset / plt_auc_pvals_norm_subset) +
+  plot_annotation(caption = "Solid coloured points: q < 0.1")
+
+outfile <- "cluster_streams_auc_pvals_subset.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_subset)
+invisible(dev.off())
+```
+
+## Import enrichment AUC nulls
+
+```{r import-permutations}
 batch_file <- df_permutation_files$file[1]
 
 # Import permutations enrichment values
@@ -2026,474 +2122,484 @@ samples_batch <- simplify2array(
       .f = function(x){x$result$enrichment})
 )
 gc()
+```
 
-B <- dim(samples_batch)[3]
-mat_auc_nulls <- matrix(data = 0, nrow = nrow(samples_batch), ncol = B)
+```{r functions}
+#' Compute enrichment curve AUC null distributions
+#'
+#' @param cluster_stream (character vector) Cluster stream IDs
+#' @param samples (array) 3D array of pathways by clusters by samples
+#' @param normalize (logical scalar) Normalize enrichment curves before integrating
+#'
+#' @returns (matrix) Matrix of pathways by samples with AUC values
+compute_auc_nulls <- function(cluster_stream, samples, normalize = TRUE) {
+
+B <- dim(samples)[3]
+mat_auc_nulls <- matrix(data = 0, nrow = nrow(samples), ncol = B)
 for (b in 1:B) {
   mat_auc_nulls[,b] <- integrate_enrichment_curves(
-    x = samples_batch[,,b], 
-    cluster_stream = cluster_group_ids
+    x = samples[,,b], 
+    cluster_stream = cluster_stream,
+    normalize = normalize
     )
 }
 
-# Filter for pathways and complete observations
-mat_auc_nulls <- mat_auc_nulls[idx_pathways,]
-mat_auc_nulls <- mat_auc_nulls[idx_complete,]
-rownames(mat_auc_nulls) <- rownames(mat_E_complete)
+rownames(mat_auc_nulls) <- rownames(samples)
 colnames(mat_auc_nulls) <- paste0("X", 1:ncol(mat_auc_nulls))
 
-# Convert to long form data frame
-df_auc_nulls <- mat_auc_nulls |> 
-  as_tibble(rownames = "ID") |> 
-  pivot_longer(cols = -ID, names_to = "cols", values_to = "AUC") |> 
-  mutate(seed = as.integer(str_remove(cols, "X"))) |> 
-  select(-cols)
+return(mat_auc_nulls)
 
-df_auc_nulls <- df_auc_nulls |> 
-  left_join(df_reactome |> 
-              select(ID = IDBader, Name),
-            by = "ID")
-
-```
-
-
-#### Un-normalized
-
-```{r}
-mat_auc_nulls_unnormed <- matrix(data = 0, nrow = nrow(samples_batch), ncol = B)
-for (b in 1:B) {
-  mat_auc_nulls_unnormed[,b] <- integrate_enrichment_curves(
-    x = samples_batch[,,b], 
-    cluster_stream = cluster_group_ids,
-    normalize = FALSE
-    )
 }
-
-# Filter for pathways and complete observations
-mat_auc_nulls_unnormed <- mat_auc_nulls_unnormed[idx_pathways,]
-mat_auc_nulls_unnormed <- mat_auc_nulls_unnormed[idx_complete,]
-rownames(mat_auc_nulls_unnormed) <- rownames(mat_E_complete)
-colnames(mat_auc_nulls_unnormed) <- paste0("X", 1:ncol(mat_auc_nulls_unnormed))
-
-# Convert to long form data frame
-df_auc_nulls_unnormed <- mat_auc_nulls_unnormed |> 
-  as_tibble(rownames = "ID") |> 
-  pivot_longer(cols = -ID, names_to = "cols", values_to = "AUC") |> 
-  mutate(seed = as.integer(str_remove(cols, "X"))) |> 
-  select(-cols)
-
-df_auc_nulls_unnormed <- df_auc_nulls_unnormed |> 
-  left_join(df_reactome |> 
-              select(ID = IDBader, Name),
-            by = "ID")
-
 ```
 
+```{r compute-auc-nulls}
+# Compute enrichment curve AUC null distributions
+list_auc_nulls <- map(.x = list_cluster_streams_ids, 
+                      .f = compute_auc_nulls, 
+                      samples = samples_batch, 
+                      normalize = FALSE)
+
+# Filter for desired pathways
+list_auc_nulls <- list_auc_nulls |> 
+  map(.f = function(x) {x[idx_pathways,]})  
+
+# Compute normalized enrichment curve AUC null distributions
+list_auc_nulls_norm <- map(.x = list_cluster_streams_ids, 
+                           .f = compute_auc_nulls, 
+                           samples = samples_batch, 
+                           normalize = TRUE)
+
+# Filter for desired pathways
+list_auc_nulls_norm <- list_auc_nulls_norm |> 
+  map(.f = function(x) {x[idx_pathways,]})  
+```
 
 ### Plot: Enrichment curves with small AUC but significant
 
 Some of the significant enrichment curves have small AUC compared to others. Let's make sure that isn't an error
 
 ```{r}
-df_small_auc <- df_enrichment_cluster_stream_auc |> 
-  filter(p.value < 0.05) |> 
-  arrange(AUC) |> 
-  head(n = 6)
-
-plt_small_auc_1 <- df_enrichment_cluster_stream |> 
-  semi_join(df_small_auc, by = "ID") |> 
-  ggplot(aes(x = nk, y = E_norm, group = Name, col = Name)) + 
-  geom_line() +
-  geom_hline(yintercept = 0, linetype = "dashed") + 
-  scale_x_continuous(breaks = seq(0, 10, 1)) + 
-    labs(x = "Cluster solution (nk)",
-       y = "E - E(nk = 2)",
-       col = NULL) +
-  theme_bw() +
-  theme(panel.grid.minor.x = element_blank())
-
-plt_small_auc_2 <- df_auc_nulls |> 
-  semi_join(df_small_auc, by = "ID") |> 
-  ggplot(aes(x = AUC)) + 
-  geom_histogram(fill = "grey70", col = "grey20") +
-  geom_vline(data = df_small_auc, 
-             mapping = aes(xintercept = AUC),
-             col = "red") + 
-  facet_wrap(~Name, ncol = 3) +
-  labs(y = NULL) + 
-  theme_bw()
-
-(plt_small_auc_1 / plt_small_auc_2)
+# df_small_auc <- df_enrichment_cluster_stream_auc |> 
+#   filter(p.value < 0.05) |> 
+#   arrange(AUC) |> 
+#   head(n = 6)
+# 
+# plt_small_auc_1 <- df_enrichment_cluster_stream |> 
+#   semi_join(df_small_auc, by = "ID") |> 
+#   ggplot(aes(x = nk, y = E_norm, group = Name, col = Name)) + 
+#   geom_line() +
+#   geom_hline(yintercept = 0, linetype = "dashed") + 
+#   scale_x_continuous(breaks = seq(0, 10, 1)) + 
+#     labs(x = "Cluster solution (nk)",
+#        y = "E - E(nk = 2)",
+#        col = NULL) +
+#   theme_bw() +
+#   theme(panel.grid.minor.x = element_blank())
+# 
+# plt_small_auc_2 <- df_auc_nulls |> 
+#   semi_join(df_small_auc, by = "ID") |> 
+#   ggplot(aes(x = AUC)) + 
+#   geom_histogram(fill = "grey70", col = "grey20") +
+#   geom_vline(data = df_small_auc, 
+#              mapping = aes(xintercept = AUC),
+#              col = "red") + 
+#   facet_wrap(~Name, ncol = 3) +
+#   labs(y = NULL) + 
+#   theme_bw()
+# 
+# (plt_small_auc_1 / plt_small_auc_2)
 ```
 
 Significance makes sense given the null distributions
 
+## Max-AUC familywise error correction
 
-### Enrichment curves for pathway subset
+Let's see if using a different multiple corrections method does anything. Using a "max T" type procedure.
 
-Examine the enrichment curves for the PCA subset of 15 pathways
+```{r functions}
+#' Compute maxT p-values for enrichment curve AUCs
+#'
+#' @param stream (character vector) Cluster IDs in stream
+#' @param stats (tibble) Data frame containing AUC stats across pathways
+#' @param samples (matrix) Matrix of AUC null distributions across pathways
+#'
+#' @returns (numeric vector) MaxT p-values across pathways
+compute_auc_maxT_pvalues <- function(stream, stats, samples) {
+  pvals <- compute_maxT_pvalues(x = stats[[stream]][["AUC"]], 
+                                samples = samples[[stream]])
+  names(pvals) <- stats[[stream]][["ID"]]
+  return(pvals)
+}
 
-```{r}
-# Filter synaptic group AUC values for pathway subset
-df_synaptic_auc_subset <- df_enrichment_cluster_stream_auc |> 
-  semi_join(df_pathway_subset, by = "ID") |> 
-  mutate(Name = factor(Name, levels = df_pathway_subset$pathway)) |> 
-  mutate(significant = p.value < 0.05)
+# Compute maxT p-values using AUCs
+list_auc_maxT_pvals <- map(.x = names(list_enrichment_auc_stats),
+                           .f = compute_auc_maxT_pvalues,
+                           stats = list_enrichment_auc_stats,
+                           samples = list_auc_nulls)
+names(list_auc_maxT_pvals) <- names(list_enrichment_auc_stats)
 
-df_synaptic_subset <- df_enrichment_cluster_stream |> 
-  semi_join(df_pathway_subset, by = "ID") |> 
-  mutate(Name = factor(Name, levels = df_pathway_subset$pathway))
+# Compute maxT p-values using normalized curve AUCs
+list_auc_maxT_pvals_norm <- map(.x = names(list_enrichment_auc_stats_norm),
+                           .f = compute_auc_maxT_pvalues,
+                           stats = list_enrichment_auc_stats_norm,
+                           samples = list_auc_nulls_norm)
+names(list_auc_maxT_pvals_norm) <- names(list_enrichment_auc_stats_norm)
+```
 
-plt_subset_1 <- ggplot(df_synaptic_subset, 
-       aes(x = nk, y = E_norm, group = Name, 
-           colour = Name)) + 
-  geom_line() + 
-  labs(y = "E - E0", title = "Synaptic-Immune cluster stream") +
-  scale_x_continuous(breaks = seq(0, 10, 1)) + 
-  labs(x = "Cluster solution (nk)",
-       y = "E - E(nk = 2)",
-       col = NULL) +
-  theme_bw() +
-  theme(panel.grid.minor.x = element_blank())
+### Plot: MaxT p-values vs AUC
 
+Examine the relationship between MaxT p-values and AUC across all streams, both for raw and normalized enrichment curves
 
-plt_subset_2 <- ggplot(df_synaptic_auc_subset, 
-       aes(x = AUC, y = fct_rev(Name), col = significant)) + 
-  geom_segment(mapping = aes(xend = 0, yend = fct_rev(Name))) +
-  geom_vline(xintercept = 0) + 
+```{r plt-auc-pvals-maxT}
+df_auc_stats_maxT <- list_auc_maxT_pvals |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals), each = sum(idx_pathways))) |> 
+  right_join(df_auc_stats, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+df_auc_stats_maxT_norm <- list_auc_maxT_pvals_norm |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_norm), each = sum(idx_pathways))) |> 
+  right_join(df_auc_stats_norm, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+plt_auc_pvals_maxT <- ggplot(df_auc_stats_maxT, 
+                             aes(x = AUC, y = -log10(p.value.maxT), 
+                                 col = stream)) +
   geom_point() +
-  scale_y_discrete(position = "right") +
-  scale_colour_manual(values = c("grey60", "seagreen2"), guide = "none") + 
-  labs(y = NULL) +
-  theme_bw()
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
 
+plt_auc_pvals_maxT_norm <- ggplot(df_auc_stats_maxT_norm, 
+       aes(x = AUC, y = -log10(p.value.maxT), col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
 
-outfile <- paste0("cluster_stream_", stream_colour, "_subset_pathways_curves.pdf")
+pw_auc_pvals_maxT <- (plt_auc_pvals_maxT / plt_auc_pvals_maxT_norm)
+
+outfile <- "cluster_streams_auc_pvals_maxT.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
     width = unit(10, "in"),
-    height = unit(4, "in"))
-print(plt_subset_1)
+    height = unit(6, "in"))
+print(pw_auc_pvals_maxT)
 invisible(dev.off())
+```
 
-outfile <- paste0("cluster_stream_", stream_colour, "_subset_pathways_auc.pdf")
+### Standardized AUC
+
+Running a max-T procedure on raw enrichment values doesn't make much sense because the fold-enrichment varies substantially across pathways. So let's compute a standardized AUC based on the null distributions.
+
+```{r functions}
+#' Standardize null distributions
+#'
+#' @param samples (matrix) Statistics for pathways-by-samples
+#'
+#' @returns (matrix) Standardize statistics
+standardize_nulls <- function(samples) {
+  
+  # Compute rowwise means and standard deviations
+  means <- apply(samples, MARGIN = 1, FUN = mean)
+  sdevs <- apply(samples, MARGIN = 1, FUN = sd)
+  
+  # Reshape summary statistics to match the full data
+  sample_means <- matrix(rep(means, each = ncol(samples)),
+                         ncol = ncol(samples),
+                         nrow = nrow(samples), 
+                         byrow = TRUE)
+  
+  sample_sdevs <- matrix(rep(sdevs, each = ncol(samples)), 
+                         ncol = ncol(samples),
+                         nrow = nrow(samples),
+                         byrow = TRUE)
+  
+  # Standardize the samples
+  samples_scaled <- (samples - sample_means)/sample_sdevs
+  
+  return(samples_scaled)
+  
+}
+
+
+#' Standardize enrichment curve AUC statistics
+#'
+#' @param stream (character scalar) Cluster stream ID
+#' @param stats (list) List of enrichment curve AUC stats
+#' @param samples (list) List of AUC null distributions
+#'
+#' @returns (tibble) Data frame of standardized stats
+standardize_auc_stats <- function(stream, stats, samples) {
+  
+  df_means <- samples[[stream]] |> 
+    apply(MARGIN = 1, FUN = mean) |> 
+    enframe(name = "ID", value = "AUC_mean")
+  
+  df_sdevs <- samples[[stream]] |> 
+    apply(MARGIN = 1, FUN = sd) |> 
+    enframe(name = "ID", value = "AUC_sdev")
+  
+  out <- stats[[stream]] |> 
+    left_join(df_means, by = "ID") |> 
+    left_join(df_sdevs, by = "ID") |> 
+    mutate(AUC = (AUC - AUC_mean)/AUC_sdev)
+  
+  return(out)
+  
+}
+```
+
+```{r compute-scaled-auc-stats}
+# Standardize AUC null distributions
+list_auc_nulls_scaled <- map(.x = list_auc_nulls, .f = standardize_nulls)
+
+# Standardize AUC stats
+list_auc_stats_scaled <- map(.x = names(list_enrichment_auc_stats),
+                             .f = standardize_auc_stats,
+                             stats = list_enrichment_auc_stats,
+                             samples = list_auc_nulls)
+names(list_auc_stats_scaled) <- names(list_enrichment_auc_stats)
+
+# Some pathways have no variance across permutations. Remove these
+mat_na <- is.na(list_auc_nulls_scaled[[1]])
+idx_pathways_all_null <- rowSums(mat_na) == ncol(mat_na)
+list_auc_nulls_scaled <- map(.x = list_auc_nulls_scaled,
+                             .f = function(x) {x[!idx_pathways_all_null,]})
+list_auc_stats_scaled <- map(.x = list_auc_stats_scaled, 
+                             .f = function(x) {x[!idx_pathways_all_null,]})
+
+# Compute maxT p-values using AUCs
+list_auc_maxT_pvals_scaled <- map(.x = names(list_auc_stats_scaled),
+                                  .f = compute_auc_maxT_pvalues,
+                                  stats = list_auc_stats_scaled,
+                                  samples = list_auc_nulls_scaled)
+names(list_auc_maxT_pvals_scaled) <- names(list_auc_stats_scaled)
+```
+
+```{r compute-normed-scaled-auc-stats}
+# Standardize AUC null distributions
+list_auc_nulls_norm_scaled <- map(.x = list_auc_nulls_norm, .f = standardize_nulls)
+
+# Standardize AUC stats
+list_auc_stats_norm_scaled <- map(.x = names(list_enrichment_auc_stats_norm),
+                             .f = standardize_auc_stats,
+                             stats = list_enrichment_auc_stats_norm,
+                             samples = list_auc_nulls_norm)
+names(list_auc_stats_norm_scaled) <- names(list_enrichment_auc_stats_norm)
+
+list_auc_nulls_norm_scaled <- map(.x = list_auc_nulls_norm_scaled, 
+                                  .f = function(x) {x[!idx_pathways_all_null,]})
+list_auc_stats_norm_scaled <- map(.x = list_auc_stats_norm_scaled, 
+                                  .f = function(x) {x[!idx_pathways_all_null,]})
+
+
+
+# Compute maxT p-values using AUCs
+list_auc_maxT_pvals_norm_scaled <- map(.x = names(list_auc_stats_norm_scaled),
+                                       .f = compute_auc_maxT_pvalues,
+                                       stats = list_auc_stats_norm_scaled,
+                                       samples = list_auc_nulls_norm_scaled)
+names(list_auc_maxT_pvals_norm_scaled) <- names(list_auc_stats_norm_scaled)
+```
+
+#### Plot: MaxT p-values vs AUC
+
+```{r plt-auc-pvals-maxT-scaled}
+
+df_auc_stats_scaled <- bind_rows(list_auc_stats_scaled, .id = "stream") 
+
+df_auc_stats_scaled <- list_auc_maxT_pvals_scaled |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_scaled),
+                      each = sum(!idx_pathways_all_null))) |> 
+  right_join(df_auc_stats_scaled, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+
+df_auc_stats_norm_scaled <- bind_rows(list_auc_stats_norm_scaled, .id = "stream") 
+df_auc_stats_norm_scaled <- list_auc_maxT_pvals_norm_scaled |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_norm_scaled),
+                      each = sum(!idx_pathways_all_null))) |> 
+  right_join(df_auc_stats_norm_scaled, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+
+plt_auc_pvals_maxT_scaled <- ggplot(df_auc_stats_scaled, 
+                             aes(x = AUC, y = -log10(p.value.maxT), 
+                                 col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_auc_pvals_maxT_norm_scaled <- ggplot(df_auc_stats_norm_scaled, 
+                                         aes(x = AUC, y = -log10(p.value.maxT), col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_maxT_scaled <- (plt_auc_pvals_maxT_scaled / plt_auc_pvals_maxT_norm_scaled)
+
+outfile <- "cluster_streams_auc_pvals_maxT_scaled.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
-    width = unit(6, "in"),
-    height = unit(5, "in"))
-print(plt_subset_2)
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_maxT_scaled)
 invisible(dev.off())
 ```
 
+### Pathway subset
+
 ```{r}
-df_synaptic_auc_subset |> 
-  select(Name, AUC, p.value) |> 
-  mutate(q.value = p.adjust(p.value, method = "fdr")) |> 
-  arrange(p.value)
+idx_pathway_subset_maxT <- list_auc_stats_scaled[[1]][["ID"]] %in% df_pathway_subset$ID
+
+list_auc_stats_scaled_subset <- list_auc_stats_scaled |> 
+  map(.f = function(x){x[idx_pathway_subset_maxT,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+list_auc_nulls_scaled_subset <- map(.x = list_auc_nulls_scaled,
+                                    .f = function(x){x[idx_pathway_subset_maxT,]})
+
+list_auc_maxT_pvals_scaled_subset <- map(.x = names(list_auc_stats_scaled_subset),
+                                         .f = compute_auc_maxT_pvalues,
+                                         stats = list_auc_stats_scaled_subset,
+                                         samples = list_auc_nulls_scaled_subset)
+names(list_auc_maxT_pvals_scaled_subset) <- names(list_auc_stats_scaled_subset)
 ```
 
-Nominally significant pathways are "Adaptive Immune System" and "Protein-protein interactions at synapses". Significant at FDR < 0.10. 
-
-What if we look at un-normalized enrichment curves?
-
 ```{r}
-# Filter synaptic group AUC values for pathway subset
-df_enrichment_cluster_stream_auc_unnormed |> 
-  semi_join(df_pathway_subset, by = "ID") |> 
-  mutate(Name = factor(Name, levels = df_pathway_subset$pathway)) |> 
-  mutate(q.value = p.adjust(p.value, method = "fdr")) |> 
-  mutate(significant = p.value < 0.05) |> 
-  select(Name, AUC, p.value, q.value) |> 
-  arrange(p.value)
+list_auc_stats_norm_scaled_subset <- list_auc_stats_norm_scaled |> 
+  map(.f = function(x){x[idx_pathway_subset_maxT,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+list_auc_nulls_norm_scaled_subset <- map(.x = list_auc_nulls_norm_scaled,
+                                    .f = function(x){x[idx_pathway_subset_maxT,]})
+
+list_auc_maxT_pvals_norm_scaled_subset <- map(.x = names(list_auc_stats_norm_scaled_subset),
+                                         .f = compute_auc_maxT_pvalues,
+                                         stats = list_auc_stats_norm_scaled_subset,
+                                         samples = list_auc_nulls_norm_scaled_subset)
+names(list_auc_maxT_pvals_norm_scaled_subset) <- names(list_auc_stats_norm_scaled_subset)
 ```
 
-Doesn't change the pattern. FDR-adjusted p-values become slightly worse. 
+#### Plot: MaxT p-values vs AUC
+
+```{r plt-auc-pvals-maxT-scaled}
+df_auc_stats_scaled_subset <- bind_rows(list_auc_stats_scaled_subset, .id = "stream") 
+
+df_auc_stats_scaled_subset <- list_auc_maxT_pvals_scaled_subset |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_scaled_subset),
+                      each = sum(idx_pathway_subset_maxT))) |> 
+  right_join(df_auc_stats_scaled_subset, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
 
 
-### Max-AUC familywise error correction
+df_auc_stats_norm_scaled_subset <- bind_rows(list_auc_stats_norm_scaled_subset, .id = "stream") 
+df_auc_stats_norm_scaled_subset <- list_auc_maxT_pvals_norm_scaled_subset |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_norm_scaled_subset),
+                      each = sum(idx_pathway_subset_maxT))) |> 
+  right_join(df_auc_stats_norm_scaled_subset, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
 
-Let's see if using a different multiple corrections method does anything. Using a "max T" type procedure. 
+plt_auc_pvals_maxT_scaled_subset <- ggplot(df_auc_stats_scaled_subset, 
+                             aes(x = AUC, y = -log10(p.value.maxT), 
+                                 col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
 
-#### Normalized enrichment AUC
+plt_auc_pvals_maxT_norm_scaled_subset <- ggplot(df_auc_stats_norm_scaled_subset, 
+                                         aes(x = AUC, y = -log10(p.value.maxT), col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
 
-```{r}
-# Filter for pathways in PCA subset
-idx <- rownames(mat_auc_nulls) %in% df_pathway_subset$ID
-mat_auc_nulls_subset <- mat_auc_nulls[idx,]
+pw_auc_pvals_maxT_scaled_subset <- (plt_auc_pvals_maxT_scaled_subset / plt_auc_pvals_maxT_norm_scaled_subset)
 
-# For each pathway, compute the max over permutations
-df_auc_nulls_subset_max <- apply(mat_auc_nulls_subset, 2, max) |>
-    enframe(name = "col", value = "AUC.max") |> 
-    mutate(seed = as.integer(str_remove(col, "X"))) |> 
-    select(-col)
-
-plt_max_null <- ggplot(df_auc_nulls_subset_max, aes(x = AUC.max)) +
-    geom_histogram(fill = "grey70", col = "grey30", binwidth = 5) +
-  geom_vline(xintercept = df_synaptic_auc_subset$AUC,
-             colour = stream_colour) +
-  scale_x_continuous(breaks = seq(-1000, 1000, by = 50)) + 
-  labs(x = "AUC",
-       y = NULL,
-       title = "Null distribution of synaptic-immune maximum enrichment AUC") + 
-  theme_bw()
-
-outfile <- paste0("cluster_stream_", stream_colour, "_subset_max_null.pdf")
+outfile <- "cluster_streams_auc_pvals_maxT_scaled_subset.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
-    width = unit(8, "in"),
-    height = unit(4, "in"))
-print(plt_max_null)
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_maxT_scaled_subset)
 invisible(dev.off())
 ```
 
-```{r}
-df_synaptic_auc_subset <- df_synaptic_auc_subset |> 
-  mutate(p.value.maxE = 0)
-for (i in 1:nrow(df_synaptic_auc_subset)) {
-  pval <- (sum(df_auc_nulls_subset_max$AUC.max >= df_synaptic_auc_subset[[i, "AUC"]])+1)/(B+1)
-  df_synaptic_auc_subset[[i, "p.value.maxE"]] <- pval
-}
+MaxT doesn't seem to give us anything that FDR doesn't.
 
-df_synaptic_auc_subset |> 
-  arrange(p.value.maxE) |> 
-  select(Name, AUC, p.value, p.value.maxE)
-```
-
-#### Un-normalized enrichment AUC
+#### Plot:
 
 ```{r}
-# Filter synaptic group AUC values for pathway subset
-df_synaptic_auc_unnormed_subset <- df_enrichment_cluster_stream_auc_unnormed |> 
-  semi_join(df_pathway_subset, by = "ID") |> 
-  mutate(Name = factor(Name, levels = df_pathway_subset$pathway)) |> 
-  mutate(significant = p.value < 0.05)
-
-# df_synaptic_subset <- df_enrichment_cluster_stream_auc_unnormed |> 
-#   semi_join(df_pathway_subset, by = "ID") |> 
-#   mutate(Name = factor(Name, levels = df_pathway_subset$pathway))
+ggplot(df_auc_stats_norm_scaled_subset, 
+       aes(x = -log10(p.value.maxT), y = -log10(q.value),
+           col = stream, group = stream)) + 
+         geom_point()
 ```
 
-
-```{r}
-# Filter for pathways in PCA subset
-idx <- rownames(mat_auc_nulls_unnormed) %in% df_pathway_subset$ID
-mat_auc_nulls_unnormed_subset <- mat_auc_nulls_unnormed[idx,]
-
-# For each pathway, compute the max over permutations
-df_auc_nulls_unnormed_subset_max <- apply(mat_auc_nulls_unnormed_subset, 2, max) |>
-    enframe(name = "col", value = "AUC.max") |> 
-    mutate(seed = as.integer(str_remove(col, "X"))) |> 
-    select(-col)
-
-ggplot(df_auc_nulls_unnormed_subset_max, aes(x = AUC.max)) +
-  geom_histogram(fill = "grey70", col = "grey30", binwidth = 5) +
-  geom_vline(xintercept = df_synaptic_auc_unnormed_subset$AUC,
-             colour = stream_colour) +
-  scale_x_continuous(breaks = seq(-1000, 1000, by = 50)) + 
-  labs(x = "AUC",
-       y = NULL,
-       title = "Null distribution of synaptic-immune maximum enrichment AUC") + 
-  theme_bw()
-```
-
-```{r}
-df_synaptic_auc_unnormed_subset <- df_synaptic_auc_unnormed_subset |> 
-  mutate(p.value.maxE = 0)
-for (i in 1:nrow(df_synaptic_auc_unnormed_subset)) {
-  pval <- (sum(df_auc_nulls_unnormed_subset_max$AUC.max >= df_synaptic_auc_unnormed_subset[[i, "AUC"]])+1)/(B+1)
-  df_synaptic_auc_unnormed_subset[[i, "p.value.maxE"]] <- pval
-}
-
-df_synaptic_auc_unnormed_subset |> 
-  arrange(p.value.maxE) |> 
-  select(Name, AUC, p.value, p.value.maxE)
-```
-
-#### Standardized AUC
-
-Running a max-T procedure on raw enrichment values doesn't make much sense because the fold-enrichment varies substantially across pathways. So let's compute a standardized AUC based on the null distributions. 
-
-```{r}
-# Compute mean and SD for each pathway
-df_auc_nulls_summary <- df_auc_nulls |> 
-  group_by(ID) |> 
-  summarise(AUC_mean = mean(AUC),
-            AUC_sd = sd(AUC)) |> 
-  ungroup()
-
-# Scale AUC for each pathway
-df_auc_nulls_scaled <- df_auc_nulls |> 
-  left_join(df_auc_nulls_summary, by = "ID") |> 
-  mutate(AUC_scaled = (AUC - AUC_mean)/AUC_sd)
-
-# Join scaled AUC values to cluster stream data
-df_enrichment_cluster_stream_auc_scaled <- df_enrichment_cluster_stream_auc |> 
-  left_join(df_auc_nulls_summary, by = "ID") |> 
-  mutate(AUC_scaled = (AUC - AUC_mean)/AUC_sd)
-
-# Remove pathways where all permutations are 0
-pathway_ids_all_zero <- df_enrichment_cluster_stream_auc_scaled |> 
-  filter(is.na(AUC_scaled)) |> 
-  pull(ID)
-
-df_enrichment_cluster_stream_auc_scaled <- df_enrichment_cluster_stream_auc_scaled |> 
-  filter(!(ID %in% pathway_ids_all_zero))
-
-df_auc_nulls_scaled <- df_auc_nulls_scaled |> 
-  filter(!(ID %in% pathway_ids_all_zero))
-
-# Examine the distribution of AUC values
-df_enrichment_cluster_stream_auc_scaled  |> 
-  select(ID, AUC, AUC_scaled) |> 
-  pivot_longer(cols = -ID, names_to = "measure", values_to = "value") |> 
-  ggplot(aes(x = value)) + 
-  geom_histogram() +
-  facet_wrap(~measure, scales = "free_x") +
-  theme_bw()
-```
-
-```{r}
-mat_auc_nulls_scaled <- df_auc_nulls_scaled |> 
-  mutate(cols = paste0("X", seed)) |> 
-  select(ID, cols, AUC_scaled) |> 
-  pivot_wider(id_cols = ID, names_from = "cols", values_from = "AUC_scaled") |> 
-  column_to_rownames("ID") |> 
-  as.matrix()
-
-# Filter for pathways in PCA subset
-idx <- rownames(mat_auc_nulls_scaled) %in% df_pathway_subset$ID
-mat_auc_nulls_scaled_subset <- mat_auc_nulls_scaled[idx,]
-
-# For each pathway, compute the max over permutations
-df_auc_nulls_scaled_subset_max <- apply(mat_auc_nulls_scaled_subset, 2, max) |>
-    enframe(name = "col", value = "AUC.max") |> 
-    mutate(seed = as.integer(str_remove(col, "X"))) |> 
-    select(-col)
-
-df_auc_subset_scaled <- df_enrichment_cluster_stream_auc_scaled |> 
-  semi_join(df_pathway_subset, by = "ID")
-
-plt_max_null_scaled <- ggplot(df_auc_nulls_scaled_subset_max, aes(x = AUC.max)) +
-    geom_histogram(fill = "grey70", col = "grey30") +
-  geom_vline(xintercept = df_auc_subset_scaled$AUC_scaled,
-             colour = stream_colour) +
-  labs(x = "AUC (scaled)",
-       y = NULL,
-       title = "Null distribution of synaptic-immune maximum scaled enrichment AUC") + 
-  theme_bw()
-
-outfile <- paste0("cluster_stream_", stream_colour, "_subset_max_null_scaled.pdf")
-outfile <- file.path(output_dir, outfile)
-pdf(file = outfile,
-    width = unit(8, "in"),
-    height = unit(4, "in"))
-print(plt_max_null_scaled)
-invisible(dev.off())
-```
-
-```{r}
-df_auc_subset_scaled <- df_auc_subset_scaled |> 
-  mutate(p.value.maxE = 0)
-for (i in 1:nrow(df_auc_subset_scaled)) {
-  pval <- (sum(df_auc_nulls_scaled_subset_max$AUC.max >= df_auc_subset_scaled[[i, "AUC_scaled"]])+1)/(B+1)
-  df_auc_subset_scaled[[i, "p.value.maxE"]] <- pval
-}
-
-df_auc_subset_scaled |> 
-  arrange(p.value.maxE) |> 
-  select(Name, AUC, AUC_scaled, p.value.maxE)
-```
-
-Finding basically the same result as with the FDR correction. 
-
-
-#### Un-normalized standardized AUC
-
-
-```{r}
-# Compute mean and SD for each pathway
-df_auc_nulls_unnormed_summary <- df_auc_nulls_unnormed |> 
-  group_by(ID) |> 
-  summarise(AUC_mean = mean(AUC),
-            AUC_sd = sd(AUC)) |> 
-  ungroup()
-
-# Scale AUC for each pathway
-df_auc_nulls_unnormed_scaled <- df_auc_nulls_unnormed |> 
-  left_join(df_auc_nulls_summary, by = "ID") |> 
-  mutate(AUC_scaled = (AUC - AUC_mean)/AUC_sd)
-
-# Join scaled AUC values to cluster stream data
-df_enrichment_cluster_stream_auc_unnormed_scaled <- df_enrichment_cluster_stream_auc_unnormed |> 
-  left_join(df_auc_nulls_summary, by = "ID") |> 
-  mutate(AUC_scaled = (AUC - AUC_mean)/AUC_sd)
-
-df_enrichment_cluster_stream_auc_unnormed_scaled <- df_enrichment_cluster_stream_auc_unnormed_scaled |> 
-  filter(!(ID %in% pathway_ids_all_zero))
-
-df_auc_nulls_unnormed_scaled <- df_auc_nulls_unnormed_scaled |> 
-  filter(!(ID %in% pathway_ids_all_zero))
-
-# Examine the distribution of AUC values
-df_enrichment_cluster_stream_auc_unnormed_scaled  |> 
-  select(ID, AUC, AUC_scaled) |> 
-  pivot_longer(cols = -ID, names_to = "measure", values_to = "value") |> 
-  ggplot(aes(x = value)) + 
-  geom_histogram() +
-  facet_wrap(~measure, scales = "free_x") +
-  theme_bw()
-```
-
-```{r}
-mat_auc_nulls_unnormed_scaled <- df_auc_nulls_unnormed_scaled |> 
-  mutate(cols = paste0("X", seed)) |> 
-  select(ID, cols, AUC_scaled) |> 
-  pivot_wider(id_cols = ID, names_from = "cols", values_from = "AUC_scaled") |> 
-  column_to_rownames("ID") |> 
-  as.matrix()
-
-# Filter for pathways in PCA subset
-idx <- rownames(mat_auc_nulls_unnormed_scaled) %in% df_pathway_subset$ID
-mat_auc_nulls_unnormed_scaled_subset <- mat_auc_nulls_unnormed_scaled[idx,]
-
-# For each pathway, compute the max over permutations
-df_auc_nulls_unnormed_scaled_subset_max <- apply(mat_auc_nulls_unnormed_scaled_subset, 2, max) |>
-    enframe(name = "col", value = "AUC.max") |> 
-    mutate(seed = as.integer(str_remove(col, "X"))) |> 
-    select(-col)
-
-df_auc_subset_unnormed_scaled <- df_enrichment_cluster_stream_auc_unnormed_scaled |> 
-  semi_join(df_pathway_subset, by = "ID")
-
-ggplot(df_auc_nulls_unnormed_scaled_subset_max, aes(x = AUC.max)) +
-    geom_histogram(fill = "grey70", col = "grey30") +
-  geom_vline(xintercept = df_auc_subset_unnormed_scaled$AUC_scaled,
-             colour = stream_colour) +
-  labs(x = "AUC (scaled)",
-       y = NULL,
-       title = "Null distribution of synaptic-immune maximum scaled enrichment AUC") + 
-  theme_bw()
-```
-
-```{r}
-df_auc_subset_unnormed_scaled <- df_auc_subset_unnormed_scaled |> 
-  mutate(p.value.maxE = 0)
-for (i in 1:nrow(df_auc_subset_unnormed_scaled)) {
-  pval <- (sum(df_auc_nulls_unnormed_scaled_subset_max$AUC.max >= df_auc_subset_unnormed_scaled[[i, "AUC_scaled"]])+1)/(B+1)
-  df_auc_subset_unnormed_scaled[[i, "p.value.maxE"]] <- pval
-}
-
-df_auc_subset_unnormed_scaled |> 
-  arrange(p.value.maxE) |> 
-  select(Name, AUC, AUC_scaled, p.value.maxE)
-```
-
-Finding basically the same result as with the FDR correction. 
-
-
-
-
-### Max enrichment in stream
+## Max enrichment in stream
 
 ```{r}
 # Identify which columns belong to cluster stream
@@ -2614,7 +2720,7 @@ df_cluster_stream_max_E_subset |>
   arrange(p.value)
 ```
 
-### Mean enrichment in stream
+## Mean enrichment in stream
 
 ```{r}
 # Identify which columns belong to cluster stream
