@@ -1737,10 +1737,12 @@ compute_enrichment_auc_stats <- function(cluster_stream, enrichment,
 ```{r cluster-stream-defs}
 # List of stream cluster IDs based on "new" labels
 list_cluster_streams_new_ids <- list(
-  "seagreen2" = c("2-1", "3-3", "4-1", "5-2", "6-3", "7-4", "8-4", "9-4", "10-4"),
   "springgreen4" = c("2-1", "3-1", "4-1", "5-1", "6-1", "7-1", "8-1", "9-1", "10-1"),
-  "deeppink4" = c("2-2", "3-2", "4-3", "5-4", "6-5", "7-6", "8-7", "9-8", "10-9"),
+  "green2" = c("2-1", "3-1", "4-1", "5-1", "6-2", "7-2", "8-2", "9-2", "10-2"),
+  "darkslategrey" = c("2-1", "3-1", "4-1", "5-1", "6-2", "7-3", "8-3", "9-3", "10-3"),
+  "seagreen2" = c("2-1", "3-3", "4-1", "5-2", "6-3", "7-4", "8-4", "9-4", "10-4"),
   "sienna2" = c("2-1", "3-1", "4-2", "5-3", "6-4", "7-5", "8-5", "9-5", "10-5"),
+  "deeppink4" = c("2-2", "3-2", "4-3", "5-4", "6-5", "7-6", "8-7", "9-8", "10-9"),
   "darkorchid1" = c("2-2", "3-3", "4-4", "5-5", "6-6", "7-7", "8-8", "9-9", "10-10")
 )
 
@@ -1853,7 +1855,7 @@ pw_auc_pvals <- (plt_auc_pvals / plt_auc_pvals_norm) +
 outfile <- "cluster_streams_auc_pvals.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
-    width = unit(10, "in"),
+    width = unit(12, "in"),
     height = unit(6, "in"))
 print(pw_auc_pvals)
 invisible(dev.off())
@@ -2029,6 +2031,25 @@ out <- map(.x = names(list_cluster_streams_E_norm),
            stats = list_enrichment_auc_stats_norm)
 
 ```
+
+
+### 
+
+```{r}
+# list_auc_stats_reactome <- list_enrichment_auc_stats |> 
+  # map(.f = function(x) {left_join(x, select(df_reactome, ID = IDBader, B, Name, Root, level), by = "ID")})
+
+
+outfile <- "cluster_streams_auc_stats.csv"
+outfile <- file.path(output_dir, outfile)
+df_auc_stats |> 
+  select(-q_significant) |> 
+  left_join(select(df_reactome, ID = IDBader, B, Name, Root, level), by = "ID") |> 
+  select(Stream = stream, ID, Pathway = Name, PathwaySize = B, ReactomeRoot = Root, 
+         ReactomeLevel = level, AUC, p.value, q.value) |> 
+  write_csv(file = outfile)
+```
+
 
 ## Enrichment curves etc. for PCA pathway subset
 
@@ -2301,7 +2322,7 @@ pw_auc_pvals_maxT <- (plt_auc_pvals_maxT / plt_auc_pvals_maxT_norm)
 outfile <- "cluster_streams_auc_pvals_maxT.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
-    width = unit(10, "in"),
+    width = unit(12, "in"),
     height = unit(6, "in"))
 print(pw_auc_pvals_maxT)
 invisible(dev.off())
@@ -2483,7 +2504,7 @@ pw_auc_pvals_maxT_scaled <- (plt_auc_pvals_maxT_scaled / plt_auc_pvals_maxT_norm
 outfile <- "cluster_streams_auc_pvals_maxT_scaled.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
-    width = unit(10, "in"),
+    width = unit(12, "in"),
     height = unit(6, "in"))
 print(pw_auc_pvals_maxT_scaled)
 invisible(dev.off())
@@ -2582,7 +2603,7 @@ pw_auc_pvals_maxT_scaled_subset <- (plt_auc_pvals_maxT_scaled_subset / plt_auc_p
 outfile <- "cluster_streams_auc_pvals_maxT_scaled_subset.pdf"
 outfile <- file.path(output_dir, outfile)
 pdf(file = outfile,
-    width = unit(10, "in"),
+    width = unit(12, "in"),
     height = unit(6, "in"))
 print(pw_auc_pvals_maxT_scaled_subset)
 invisible(dev.off())
@@ -2593,11 +2614,29 @@ MaxT doesn't seem to give us anything that FDR doesn't.
 #### Plot:
 
 ```{r}
-ggplot(df_auc_stats_norm_scaled_subset, 
+plt_maxT_fdr <- ggplot(df_auc_stats_norm_scaled_subset,  
        aes(x = -log10(p.value.maxT), y = -log10(q.value),
            col = stream, group = stream)) + 
-         geom_point()
+         geom_point(size = 3) +
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) + 
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "MaxT p-value (-log10)",
+       y = "FDR-adjusted p-value (-log10)",
+       title = "Comparison between MaxT and FDR-adjusted p-values\nfor pathway subset enrichment curve AUCs") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+outfile <- "cluster_streams_auc_scaled_subset_maxT_qvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(6, "in"),
+    height = unit(6, "in"))
+print(plt_maxT_fdr)
+invisible(dev.off())
 ```
+
 
 ## Max enrichment in stream
 
@@ -2844,6 +2883,24 @@ df_cluster_stream_mean_E_subset |>
 # Anatomical segregation of pathways
 
 ```{r}
+idx_complete <- complete.cases(mat_E_all)
+idx_pathways_keep <- rownames(mat_E_all) %in% pathway_ids_keep
+idx_pathways <- idx_complete & idx_pathways_keep
+
+mat_E <- mat_E_all[idx_pathways,]
+
+mat_E <- mat_E[rowSums(mat_E) > 0,]
+
+df_E <- mat_E |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "E")
+
+ggplot(df_E, aes(x = E)) + 
+  geom_histogram(binwidth = 2) +
+  coord_cartesian(ylim = c(0, 4000))
+```
+
+```{r}
 # Get complete cases
 idx_complete <- complete.cases(mat_E)
 mat_E_complete <- mat_E[idx_complete,]
@@ -2863,15 +2920,16 @@ samples_batch <- samples_batch[idx_pathways,,]
 samples_batch <- samples_batch[idx_complete,,]
 ```
 
+
+
 ## PCA
 
 ```{r}
 n_components <- 2
 
-mat_pca_in <- scale(t(mat_E_complete))
+mat_pca_in <- scale(t(mat_E))
 
 idx_drop <- colSums(is.na(mat_pca_in)) == nrow(mat_pca_in)
-
 mat_pca_in <- mat_pca_in[,!idx_drop]
 
 pca_results <- prcomp(x = mat_pca_in)
@@ -2895,6 +2953,35 @@ ggplot(df_pca, aes(x = PC1, y = PC2, fill = colour)) +
   coord_cartesian(xlim = c(-20, 40), ylim = c(-40, 40)) + 
   theme_bw()
 ```
+
+```{r}
+idx_andr <- colnames(mat_E) %in% list_cluster_streams_ids$sienna2[-1:-2]
+mat_E_no_andr <- mat_E[,!idx_andr]
+
+pca_results <- prcomp(x = scale(t(mat_E_no_andr)))
+
+df_pca <- pca_results$x[,1:n_components] |> 
+  as_tibble(rownames = "cluster_id")
+
+cluster_group_colours_no_andr <- df_mouse_cluster_labels |> 
+  filter(colour != "sienna2") |> 
+  pull(colour) |> 
+  unique() 
+
+df_pca <- df_pca |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours_no_andr))
+
+set.seed(123)
+ggplot(df_pca, aes(x = PC1, y = PC2, fill = colour)) + 
+  geom_point(shape = 21, size = 3,
+             position = position_jitter(width = 2, height = 2)) +
+  scale_fill_manual(values = cluster_group_colours_no_andr) +
+  # coord_cartesian(xlim = c(-20, 40), ylim = c(-40, 40)) + 
+  theme_bw()
+```
+
+
 
 ```{r}
 B <- 1000
