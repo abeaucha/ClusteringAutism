@@ -1,0 +1,189 @@
+---
+title: "Untitled"
+format: html
+editor: visual
+---
+
+```{r}
+suppressPackageStartupMessages(library(tidyverse))
+suppressPackageStartupMessages(library(RMINC))
+```
+
+
+```{r}
+SRCPATH <- Sys.getenv("SRCPATH")
+PROJECTPATH <- Sys.getenv("PROJECTPATH")
+```
+
+
+```{r}
+# Pipeline directory
+pipeline_dir <- file.path(PROJECTPATH, "data/human/derivatives/v3/700/")
+
+# Import behavioural data
+behaviour_file <- file.path(pipeline_dir, "behaviour.csv")
+df_behaviour <- read_csv(behaviour_file, show_col_types = FALSE) |> 
+  select(-redcap_id)
+
+
+# Effect sizes directory
+es_dir <- file.path(pipeline_dir, "effect_sizes", "resolution_3.0", "relative")
+
+# Make a data frame of effect size file names
+df_es_files <- tibble(filenames = list.files(es_dir, pattern = "*.mnc")) |> 
+  filter(str_detect(filenames, "sub-[0-9]+")) |> 
+  mutate(subject_id = str_extract(filenames, "sub-[0-9]+"))
+
+# Join effect size file names to behaviour
+df_behaviour_es <- df_es_files |> 
+  inner_join(df_behaviour, by = "subject_id")
+
+# Import clusters data
+clusters_file <- file.path(pipeline_dir, "clusters", "resolution_3.0", "clusters.csv")
+df_clusters <- read_csv(clusters_file, show_col_types = FALSE)
+
+# Mask file for effect size images
+mask_file <-  file.path(pipeline_dir, "effect_sizes", "resolution_3.0", "mask_0.8mm_autocrop_3.0mm.mnc")
+
+mask_vol <- mincGetVolume(mask_file)
+
+length(mask_vol)
+```
+
+```{r}
+# Select behavioural measure of interest and cluster solution
+measure <- "cbcl_ep_ts"
+nk <- 2
+
+# Filter clusters for chosen solution
+df_clusters_nk <- df_clusters |> 
+  select(filenames = ID, k = all_of(paste0("nk", nk))) |> 
+  mutate(k = factor(k))
+
+# Filter behaviours for chosen measure
+df_behaviour_measure <- df_behaviour_es |> 
+  select(filenames, behaviour = all_of(measure)) |> 
+  filter(!is.na(behaviour))
+
+# Create a model input data frame
+df_model_input <- df_behaviour_measure |> 
+  inner_join(df_clusters_nk, by = "filenames") |> 
+  mutate(filenames = file.path(es_dir, filenames))
+
+```
+
+```{r}
+df_model_input |> group_by(k) |> count()
+```
+
+
+```{r}
+tmp <- mincLm(filenames ~ behaviour, data = df_model_input, mask = mask_file)
+```
+
+```{r}
+count_singular_fits <- function(expr) {
+  n_singular <- 0L
+
+  result <- withCallingHandlers(
+    expr,
+    message = function(m) {
+      if (grepl("singular", conditionMessage(m), ignore.case = TRUE)) {
+        n_singular <<- n_singular + 1L
+        invokeRestart("muffleMessage")
+      }
+    }
+  )
+
+  list(
+    result = result,
+    n_singular = n_singular
+  )
+}
+```
+
+
+```{r}
+summary_with_singularity <- function(model) {
+  c(
+    RMINC:::fixef_summary(model),
+    singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
+  )
+}
+
+
+
+nk_range <- 2:10
+
+# Select behavioural measure of interest and cluster solution
+measure <- "cbcl_ep_ts"
+
+list_models <- vector(mode = "list", length = length(nk_range))
+n_singular <- numeric(length(nk_range))
+# for(i in 1:length(nk_range)) {
+for(i in 4:5) {
+  
+  nk <- nk_range[i]
+  
+  # Filter clusters for chosen solution
+  df_clusters_nk <- df_clusters |> 
+    select(filenames = ID, k = all_of(paste0("nk", nk))) |> 
+    mutate(k = factor(k))
+  
+  # Filter behaviours for chosen measure
+  df_behaviour_measure <- df_behaviour_es |> 
+    select(filenames, behaviour = all_of(measure)) |> 
+    filter(!is.na(behaviour))
+  
+  # Create a model input data frame
+  df_model_input <- df_behaviour_measure |> 
+    inner_join(df_clusters_nk, by = "filenames") |> 
+    mutate(filenames = file.path(es_dir, filenames))
+  
+  fit <- mincLmer(
+    filenames ~ behaviour + (1 | k),
+    data = df_model_input,
+    mask = mask_file,
+    parallel = c("snowfall", 6),
+    summary_type = summary_with_singularity
+  )
+  
+  n_singular[i] <- sum(fit[, "singular"] == 1, na.rm = TRUE)
+
+
+}
+
+n_singular
+```
+
+```{r}
+fit[,7]
+```
+
+```{r}
+summary_with_singularity <- function(model) {
+  c(
+    RMINC:::fixef_summary(model),
+    singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
+  )
+}
+
+fit <- mincLmer(
+  filenames ~ behaviour + (1 | k),
+  data = df_model_input,
+  mask = mask_file,
+  parallel = c("snowfall", 4),
+  summary_type = summary_with_singularity
+)
+
+n_singular <- sum(fit[, "singular"] == 1, na.rm = TRUE)
+n_singular
+```
+
+```{r}
+colnames(fit)
+
+sum(abs(fit[,1]) > 0)
+```
+
+
