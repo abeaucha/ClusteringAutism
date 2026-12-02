@@ -50,7 +50,134 @@ mask_vol <- mincGetVolume(mask_file)
 length(mask_vol)
 ```
 
+
 ```{r}
+summary_with_singularity <- function(model) {
+  c(
+    RMINC:::fixef_summary(model),
+    singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
+  )
+}
+
+nproc <- 32
+
+
+nk_range <- 2:10
+
+# Select behavioural measure of interest and cluster solution
+measure <- "cbcl_ep_ts"
+
+list_models <- vector(mode = "list", length = length(nk_range))
+n_singular <- numeric(length(nk_range))
+for(i in 1:length(nk_range)) {
+  
+  nk <- nk_range[i]
+  
+  # Filter clusters for chosen solution
+  df_clusters_nk <- df_clusters |> 
+    select(filenames = ID, k = all_of(paste0("nk", nk))) |> 
+    mutate(k = factor(k))
+  
+  # Filter behaviours for chosen measure
+  df_behaviour_measure <- df_behaviour_es |> 
+    select(filenames, behaviour = all_of(measure)) |> 
+    filter(!is.na(behaviour))
+  
+  # Create a model input data frame
+  df_model_input <- df_behaviour_measure |> 
+    inner_join(df_clusters_nk, by = "filenames") |> 
+    mutate(filenames = file.path(es_dir, filenames))
+  
+  ti <- Sys.time()
+fit <- withCallingHandlers(
+    mincLmer(
+  filenames ~ behaviour + (1 | k),
+  data = df_model_input,
+  mask = mask_file,
+  parallel = c("snowfall", nproc),
+  summary_type = summary_with_singularity
+),
+    message = function(m) {
+      if (grepl("singular", conditionMessage(m), ignore.case = TRUE)) {
+        invokeRestart("muffleMessage")
+      }
+    }
+  )
+  tf <- Sys.time()
+  print(paste0("Processing time for nk = ", nk, ": ", round(as.numeric(difftime(tf, ti, units = "secs")), 2), " seconds"))
+  
+list_models[[i]] <- fit
+
+
+}
+
+
+```
+
+
+```{r}
+measures <- c("cbcl_ep_ts", "cbcl_ip_ts", "abas_gccs", "rbsallt", "fsiq", "scqtot", "tpocs_tot", "adhd_hi_sub", "adhd_i_sub")
+
+nk_range <- 2:10
+
+measures <- c("cbcl_ep_ts", "cbcl_ip_ts")
+nk_range <- 2:3
+
+list_models <- vector(mode = "list", length = length(measures))
+for (l in 1:length(list_models)) {
+  list_models[[l]] <- vector(mode = "list", length = length(nk_range))
+  for (ll in 1:length(nk_range)) {
+
+    message(paste0("Running mincLmer for measure = ", measures[l], " and nk = ", nk_range[ll]))
+
+      measure <- measures[l]
+      nk <- nk_range[ll]
+
+  # Filter clusters for chosen solution
+  df_clusters_nk <- df_clusters |> 
+    select(filenames = ID, k = all_of(paste0("nk", nk))) |> 
+    mutate(k = factor(k))
+  
+  # Filter behaviours for chosen measure
+  df_behaviour_measure <- df_behaviour_es |> 
+    select(filenames, behaviour = all_of(measure)) |> 
+    filter(!is.na(behaviour))
+  
+  # Create a model input data frame
+  df_model_input <- df_behaviour_measure |> 
+    inner_join(df_clusters_nk, by = "filenames") |> 
+    mutate(filenames = file.path(es_dir, filenames))
+
+    fit <- withCallingHandlers(
+    mincLmer(
+  filenames ~ behaviour + (1 | k),
+  data = df_model_input,
+  mask = mask_file,
+  parallel = c("snowfall", nproc),
+  summary_type = summary_with_singularity
+),
+    message = function(m) {
+      if (grepl("singular", conditionMessage(m), ignore.case = TRUE)) {
+        invokeRestart("muffleMessage")
+      }
+    }
+  )
+
+  list_models[[l]][[ll]] <- fit
+
+  }
+}
+```
+
+
+```{r}
+summary_with_singularity <- function(model) {
+  c(
+    RMINC:::fixef_summary(model),
+    singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
+  )
+}
+
 # Select behavioural measure of interest and cluster solution
 measure <- "cbcl_ep_ts"
 nk <- 2
@@ -70,114 +197,52 @@ df_model_input <- df_behaviour_measure |>
   inner_join(df_clusters_nk, by = "filenames") |> 
   mutate(filenames = file.path(es_dir, filenames))
 
-```
+nproc_seq <- c(16, 32, 44)
+proc_times <- numeric(length(nproc_seq))
 
-```{r}
-df_model_input |> group_by(k) |> count()
-```
+for (i in 1:length(proc_times)) {
 
+  print(paste0("Running mincLmer with ", nproc_seq[i], " processors..."))
 
-```{r}
-tmp <- mincLm(filenames ~ behaviour, data = df_model_input, mask = mask_file)
-```
-
-```{r}
-count_singular_fits <- function(expr) {
-  n_singular <- 0L
-
-  result <- withCallingHandlers(
-    expr,
+  ti <- Sys.time()
+fit <- withCallingHandlers(
+    mincLmer(
+  filenames ~ behaviour + (1 | k),
+  data = df_model_input,
+  mask = mask_file,
+  parallel = c("snowfall", nproc_seq[i]),
+  summary_type = summary_with_singularity
+),
     message = function(m) {
       if (grepl("singular", conditionMessage(m), ignore.case = TRUE)) {
-        n_singular <<- n_singular + 1L
         invokeRestart("muffleMessage")
       }
     }
   )
 
-  list(
-    result = result,
-    n_singular = n_singular
-  )
-}
-```
-
-
-```{r}
-summary_with_singularity <- function(model) {
-  c(
-    RMINC:::fixef_summary(model),
-    singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
-  )
-}
-
-
-
-nk_range <- 2:10
-
-# Select behavioural measure of interest and cluster solution
-measure <- "cbcl_ep_ts"
-
-list_models <- vector(mode = "list", length = length(nk_range))
-n_singular <- numeric(length(nk_range))
-# for(i in 1:length(nk_range)) {
-for(i in 4:5) {
-  
-  nk <- nk_range[i]
-  
-  # Filter clusters for chosen solution
-  df_clusters_nk <- df_clusters |> 
-    select(filenames = ID, k = all_of(paste0("nk", nk))) |> 
-    mutate(k = factor(k))
-  
-  # Filter behaviours for chosen measure
-  df_behaviour_measure <- df_behaviour_es |> 
-    select(filenames, behaviour = all_of(measure)) |> 
-    filter(!is.na(behaviour))
-  
-  # Create a model input data frame
-  df_model_input <- df_behaviour_measure |> 
-    inner_join(df_clusters_nk, by = "filenames") |> 
-    mutate(filenames = file.path(es_dir, filenames))
-  
-  fit <- mincLmer(
-    filenames ~ behaviour + (1 | k),
-    data = df_model_input,
-    mask = mask_file,
-    parallel = c("snowfall", 6),
-    summary_type = summary_with_singularity
-  )
-  
-  n_singular[i] <- sum(fit[, "singular"] == 1, na.rm = TRUE)
-
+tf <- Sys.time()
+proc_times[i] <- as.numeric(difftime(tf, ti, units = "secs"))
 
 }
 
-n_singular
 ```
 
 ```{r}
-fit[,7]
-```
-
-```{r}
-summary_with_singularity <- function(model) {
-  c(
-    RMINC:::fixef_summary(model),
-    singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
-  )
-}
-
-fit <- mincLmer(
-  filenames ~ behaviour + (1 | k),
-  data = df_model_input,
-  mask = mask_file,
-  parallel = c("snowfall", 4),
-  summary_type = summary_with_singularity
+df_proc_times <- tibble(
+  nproc = c(1, 2, 4, 6, 8, 10, 16, 32, 44),
+  proc_time = c(404.48, 211.21, 112.33, 77.73, 60.71, 50.25, 37.36, 29.85, 30.17)
 )
 
-n_singular <- sum(fit[, "singular"] == 1, na.rm = TRUE)
-n_singular
+ggplot(df_proc_times, aes(x = nproc, y = proc_time)) +
+  geom_point() +
+  geom_line() +
+  scale_x_continuous(breaks = nproc_seq) +
+  labs(
+    x = "Number of processors",
+    y = "Processing time (seconds)",
+    title = "Processing time vs number of processors"
+  ) +
+  theme_bw()
 ```
 
 ```{r}
