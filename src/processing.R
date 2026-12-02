@@ -1529,3 +1529,248 @@ process_POND_behavioural_data <- function(file = "data/human/registration/v3/sub
   return(df_clinical_scores_pond)
   
 }
+
+
+
+process_HBN_behavioural_data <- function(behaviour_dir, demographics_file) {
+  
+  list_HBN_assessments <- list(
+    ACE = list(code = "ACE", skip = TRUE, vars = c("ACE_Score")),
+    ARI_P = list(code = "ARI_P",
+                 skip = TRUE,
+                 vars = c("ARI_P_Total_Score")),
+    ARI_S = list(code = "ARI_S",
+                 skip = TRUE,
+                 vars = c("ARI_S_Total_Score")),
+    ASSQ = list(code = "ASSQ",
+                skip = TRUE,
+                vars = c("ASSQ_Total")),
+    CDI_P = list(code = "CDI2_P",
+                 skip = TRUE,
+                 vars = c("CDI2P_Total_T")),
+    CDI_S = list(code = "CDI2_SR",
+                 skip = TRUE,
+                 vars = c("CDI2_Total_T")),
+    CGAS = list(code = "CGAS",
+                skip = TRUE,
+                vars = c("CGAS_Score")),
+    CIS_P = list(code = "CIS_P",
+                 skip = TRUE,
+                 vars = c("CIS_P_Score")),
+    CIS_SR = list(code = "CIS_SR",
+                  skip = TRUE,
+                  vars = c("CIS_SR_Total")),
+    EVT = list(code = "EVT",
+               skip = TRUE,
+               vars = c("EVT2_StandardScore")),
+    GFTA = list(code = "GFTA",
+                skip = TRUE,
+                vars = c("GFTA_SIW_Stnd", "GFTA_SIS_Stnd")),
+    ICU_P = list(code =  "ICU_P",
+                 skip = TRUE,
+                 vars = c("ICU_P_Callous", "ICU_P_Uncaring", 
+                          "ICU_P_Unemotional", "ICU_P_Total")),
+    ICU_SR = list(code = "ICU_SR",
+                  skip = TRUE,
+                  vars = c("ICU_SR_Callous", "ICU_SR_Uncaring",
+                           "ICU_SR_Unemotional", "ICU_SR_Total")),
+    KBIT = list(code = "KBIT",
+                skip = TRUE,
+                vars = c("KBIT_IQ_Comp")),
+    MFQ_P = list(code = "MFQ_P",
+                 skip = TRUE,
+                 vars = c("MFQ_P_Total")),
+    MFQ_SR = list(code = "MFQ_SR",
+                  skip = TRUE,
+                  vars = c("MFQ_SR_Total #1")),
+    NIH_Scores = list(code = "NIH_Scores",
+                      skip = TRUE,
+                      vars = c("NIH7_Card", "NIH7_Cog", "NIH7_Flanker", 
+                               "NIH7_List", "NIH7_Pattern", "NIH7_Picture")),
+    PPVT = list(code = "PPVT",
+                skip = TRUE,
+                vars = c("PPVT4_StandardScore")),
+    Quotient = list(code = "Quotient",
+                    skip = TRUE,
+                    vars = c("quotient_global_scaled")),
+    RANRAS = list(code = "RANRAS",
+                  skip = TRUE,
+                  vars = c("RR_Let_Stnd", "RR_Obj_Stnd", "RR_Two_Stnd", "RR_Col_Stnd",
+                           "RR_Num_Stnd", "RR_Three_Stnd")),
+    RBS = list(code = "RBS",
+               skip = TRUE,
+               vars = c("Score_Total")),
+    SCARED_P = list(code = "SCARED_P",
+                    skip = TRUE,
+                    vars = c("SCARED_P_Total")),
+    SCARED_SR = list(code = "SCARED_SR",
+                     skip = TRUE,
+                     vars = c("SCARED_SR_Total")),
+    SCQ = list(code = "SCQ",
+               skip = TRUE,
+               vars = c("SCQ_Total")),
+    SDQ = list(code = "SDQ",
+               skip = TRUE,
+               vars = c("SDQ_Difficulties_Total")),
+    SDS = list(code = "SDS",
+               skip = TRUE,
+               vars = c("SDS_Total_T")),
+    STAI = list(code = "STAI",
+                skip = TRUE,
+                vars = c("STAI_SA", "STAI_TA")),
+    SWAN = list(code = "SWAN",
+                skip = TRUE,
+                vars = c("ADHD_HI", "ADHD_I")),
+    TOWRE = list(code = "TOWRE",
+                 skip = TRUE,
+                 vars = c("TOWRE_PDE_Scaled", "TOWRE_SWE_Scaled", "TOWRE_Total_Scaled")),
+    Vineland = list(code = "Vineland",
+                    skip = TRUE,
+                    vars = c("VL_Comm_Scale", "VL_DLS_Scale", "VL_Social_Scale")),
+    WHODAS_P = list(code = "WHODAS_P",
+                    skip = TRUE,
+                    vars = c("WHODAS_P_Score")),
+    WHODAS_SR = list(code = "WHODAS_SR",
+                     skip = TRUE,
+                     vars = c("WHODAS_SR_Score")),
+    YSR = list(code = "YSR",
+               skip = TRUE,
+               vars = c("YSR_Total_T"))
+  )
+  
+  
+  
+  
+  df_behaviour <- read_csv(demographics_file, show_col_types = FALSE) |> 
+    select(subject_id = Subject_ID)
+  
+  for (x in list_HBN_assessments) {
+    
+    file <- paste0("9994_", x$code, "_20220728.csv")
+    file <- file.path(behaviour_dir, file)
+    df <- read_csv(file, show_col_types = FALSE)
+    if (x$skip) {df <- df[2:nrow(df),]}
+    
+    df <- df[,c("EID", x$vars)]
+    colnames(df) <- c("subject_id", x$vars)
+    df <- df %>% 
+      mutate(across(x$vars, as.numeric)) %>% 
+      distinct()
+    
+    n_multiple <- df %>% 
+      group_by(subject_id) %>% 
+      count() %>% 
+      filter(n > 1) %>% 
+      nrow()
+    
+    if (n_multiple > 0) {
+      df <- df %>% 
+        group_by(subject_id) %>% 
+        sample_n(size = 1) %>% 
+        ungroup() 
+    }
+    
+    df_behaviour <- df_behaviour %>% 
+      left_join(df, by = "subject_id")
+  }
+  
+  
+  ## CBCL
+  
+  file <- file.path(behaviour_dir, "9994_CBCL_20220728.csv")
+  df <- read_csv(file, show_col_types = FALSE)
+  
+  df_cbcl <- df %>% 
+    select(subject_id = EID, CBCL_IP_T = CBCL_Int_T, CBCL_EP_T = CBCL_Ext_T)
+  
+  file <- file.path(behaviour_dir, "9994_CBCL_Pre_20220728.csv")
+  df <- read_csv(file, show_col_types = FALSE)
+  
+  df <- df[2:nrow(df),]
+  
+  df_cbcl_pre <- df %>% 
+    select(subject_id = EID, CBCL_IP_T = CBCL_Pre_Int_T, CBCL_EP_T = CBCL_Pre_Ext_T) %>% 
+    mutate(CBCL_IP_T = as.numeric(CBCL_IP_T),
+           CBCL_EP_T = as.numeric(CBCL_EP_T))
+  
+  df_cbcl <- bind_rows(df_cbcl, df_cbcl_pre)
+  
+  df_behaviour <- df_behaviour %>% 
+    left_join(df_cbcl, by = "subject_id")
+  
+  
+  ## IQ
+  
+  file <- file.path(behaviour_dir, "9994_WISC_20220728.csv")
+  df_wisc <- read_csv(file, show_col_types = FALSE)
+  
+  df_wisc <- df_wisc[2:nrow(df_wisc),]
+  
+  df_wisc <- df_wisc %>% 
+    select(subject_id = EID, WISC_FSIQ) %>% 
+    mutate(WISC_FSIQ = as.numeric(WISC_FSIQ)) %>% 
+    group_by(subject_id) %>% 
+    mutate(WISC_FSIQ_MEAN = mean(WISC_FSIQ)) %>% 
+    ungroup() %>% 
+    select(subject_id, WISC_FSIQ = WISC_FSIQ_MEAN) %>% 
+    distinct()
+  
+  file <- file.path(behaviour_dir, "9994_WASI_20220728.csv")
+  df_wasi <- read_csv(file, show_col_types = FALSE)
+  
+  df_wasi <- df_wasi[2:nrow(df_wasi),]
+  
+  df_wasi <- df_wasi %>% 
+    select(subject_id = EID, WASI_FSIQ) %>% 
+    mutate(WASI_FSIQ = as.numeric(WASI_FSIQ))
+  
+  df_fsiq <- full_join(df_wisc, df_wasi, by = "subject_id")
+  
+  df_fsiq <- df_fsiq %>% 
+    mutate(FSIQ = ifelse(!is.na(WASI_FSIQ), WASI_FSIQ, WISC_FSIQ)) %>% 
+    select(subject_id, FSIQ)
+  
+  df_behaviour <- df_behaviour %>% 
+    left_join(df_fsiq, by = "subject_id")
+  
+  
+  
+  ## CELF
+  
+  file <- file.path(behaviour_dir, "9994_CELF_Full_5to8_20220728.csv")
+  df_celf_5to8 <- read_csv(file, show_col_types = FALSE)
+  
+  df_celf_5to8 <- df_celf_5to8[2:nrow(df_celf_5to8),]
+  
+  df_celf_5to8 <- df_celf_5to8 %>% 
+    select(subject_id = EID, CELF_CLS_Stnd, CELF_RLI_Stnd, CELF_ELI_Stnd, CELF_LCI_Stnd) %>% 
+    mutate(CELF_CLS_Stnd = as.numeric(CELF_CLS_Stnd),
+           CELF_RLI_Stnd = as.numeric(CELF_RLI_Stnd),
+           CELF_ELI_Stnd = as.numeric(CELF_ELI_Stnd),
+           CELF_LCI_Stnd = as.numeric(CELF_LCI_Stnd))
+  
+  
+  file <- file.path(behaviour_dir, "9994_CELF_Full_9to21_20220728.csv")
+  df_celf_9to21 <- read_csv(file, show_col_types = FALSE)
+  
+  df_celf_9to21 <- df_celf_9to21[2:nrow(df_celf_9to21),]
+  
+  df_celf_9to21 <- df_celf_9to21 %>% 
+    select(subject_id = EID, CELF_CLS_Stnd, CELF_RLI_Stnd, CELF_ELI_Stnd, CELF_LCI_Stnd) %>% 
+    mutate(CELF_CLS_Stnd = as.numeric(CELF_CLS_Stnd),
+           CELF_RLI_Stnd = as.numeric(CELF_RLI_Stnd),
+           CELF_ELI_Stnd = as.numeric(CELF_ELI_Stnd),
+           CELF_LCI_Stnd = as.numeric(CELF_LCI_Stnd))
+  
+  
+  df_celf <- bind_rows(df_celf_5to8, df_celf_9to21)
+  
+  df_behaviour <- df_behaviour %>% 
+    left_join(df_celf, by = "subject_id")
+  
+  df_behaviour <- df_behaviour %>% 
+    select(-contains("_SR_"), -ARI_S_Total_Score, -CDI2_Total_T)
+  
+  return(df_behaviour)
+  
+}

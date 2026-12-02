@@ -54,7 +54,8 @@ args <- parse_args(OptionParser(option_list = option_list))
 
 args <- list(
   "pipeline-dir" = "data/human/derivatives/v3/",
-  "params-id" = "700",
+  # "params-id" = "700",
+  "params-id" = "013",
   "input-dir" = "data/human/registration/v3/subject_info/"
 )
 
@@ -81,12 +82,15 @@ if (params[["dataset"]] == "POND-SickKids") {
   file <- file.path(input_dir, "POND_database_export_20251210.csv")
   df_behaviour <- process_POND_behavioural_data(file = file)
 } else if (params[["dataset"]] == "HBN") {
-  input_dir <- file.path(input_dir, "HBN")
+  input_dir <- file.path(input_dir, "HBN", "assessment_data")
+  df_behaviour <- process_HBN_behavioural_data(
+    behaviour_dir = input_dir,
+    demographics_file <- file.path(pipeline_dir, "demographics.csv")
+  )
 }
 
 outfile <- "behaviour.csv"
 outfile <- file.path(pipeline_dir, outfile)
 write_csv(df_behaviour, file = outfile)
-
 
 
