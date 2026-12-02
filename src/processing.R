@@ -1295,3 +1295,42 @@ MakeEffectSizeMaps <- function(
     return(effect_size_data_matrix)
   }
 }
+
+
+
+consolidate_visits <- function(df, cols) {
+  
+  subject_ids <- df %>% 
+    pull(subject_id) %>% 
+    unique()
+  
+  df_init <- df %>% 
+    select(subject_id, visit_instance, all_of(cols)) %>% 
+    mutate(n_missing = rowSums(!is.na(across(all_of(cols)))))
+  
+  df_complete <- df_init %>% 
+    filter(n_missing > 0) %>% 
+    group_by(subject_id) %>% 
+    filter(visit_instance == max(visit_instance)) %>% 
+    ungroup() %>% 
+    select(subject_id, all_of(cols))
+  
+  # Participants with completed ABAS
+  ids_complete <- df_complete %>% 
+    pull(subject_id) %>% 
+    unique()
+  
+  # Participants with no ABAS scores
+  ids_missing <- setdiff(subject_ids, ids_complete)
+  
+  # Create a data frame of NAs for particpants with no scores
+  df_missing <- matrix(nrow = length(ids_missing), ncol = length(cols))
+  rownames(df_missing) <- ids_missing
+  colnames(df_missing) <- cols
+  df_missing <- as_tibble(df_missing, rownames = "subject_id")
+  
+  df_out <- bind_rows(df_complete, df_missing)
+  
+  return(df_out)
+  
+}
