@@ -52,12 +52,12 @@ source(file.path(SRCPATH, "processing.R"))
 # Parse command line args
 args <- parse_args(OptionParser(option_list = option_list))
 
-args <- list(
-  "pipeline-dir" = "data/human/derivatives/v3/",
-  # "params-id" = "700",
-  "params-id" = "013",
-  "input-dir" = "data/human/registration/v3/subject_info/"
-)
+# args <- list(
+#   "pipeline-dir" = "data/human/derivatives/v3/",
+#   # "params-id" = "700",
+#   "params-id" = "013",
+#   "input-dir" = "data/human/registration/v3/subject_info/"
+# )
 
 pipeline_dir <- args[["pipeline-dir"]]
 
@@ -75,8 +75,8 @@ params <- fetch_params_metadata(
 # Complete pipeline directory path with parameter set id
 pipeline_dir <- file.path(pipeline_dir, args[["params-id"]])
 
+# Process behavioural data for the given dataset
 input_dir <- args[["input-dir"]]
-
 if (params[["dataset"]] == "POND-SickKids") {
   input_dir <- file.path(input_dir, "POND")
   file <- file.path(input_dir, "POND_database_export_20251210.csv")
@@ -89,6 +89,7 @@ if (params[["dataset"]] == "POND-SickKids") {
   )
 }
 
+# Export behavioural data to pipeline directory
 outfile <- "behaviour.csv"
 outfile <- file.path(pipeline_dir, outfile)
 write_csv(df_behaviour, file = outfile)
