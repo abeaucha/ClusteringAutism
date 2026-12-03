@@ -46,6 +46,7 @@ fit_lmer_model <- function(x, nk, measure, model, mask, nproc, scale = TRUE) {
 
 
 # Pipeline directory
+pipeline_dir <- file.path(PROJECTPATH, "data/human/derivatives/v3/700/")
 
 # Import behavioural data
 behaviour_file <- file.path(pipeline_dir, "behaviour.csv")
