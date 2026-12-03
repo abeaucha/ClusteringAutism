@@ -42,6 +42,13 @@ df_behaviour_es <- df_es_files |>
 clusters_file <- file.path(pipeline_dir, "clusters", "resolution_3.0", "clusters.csv")
 df_clusters <- read_csv(clusters_file, show_col_types = FALSE)
 
+df <- df_behaviour_es  |> 
+left_join(df_clusters, by = c("filenames" = "ID"))
+
+df <- df  |> 
+mutate(filenames = file.path(es_dir, filenames)) 
+
+
 # Mask file for effect size images
 mask_file <-  file.path(pipeline_dir, "effect_sizes", "resolution_3.0", "mask_0.8mm_autocrop_3.0mm.mnc")
 
@@ -50,14 +57,50 @@ mask_vol <- mincGetVolume(mask_file)
 length(mask_vol)
 ```
 
-
 ```{r}
 summary_with_singularity <- function(model) {
-  c(
-    RMINC:::fixef_summary(model),
-    singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
-  )
+    c(
+        RMINC:::fixef_summary(model),
+        singular = as.numeric(lme4::isSingular(model, tol = 1e-4))
+    )
 }
+
+fit_lmer_model <- function(x, nk, measure, model, mask, nproc, scale = TRUE) {
+    x <- x |>
+        select(filenames, behaviour = all_of(measure), k = all_of(paste0("nk", nk))) |>
+        filter(!is.na(behaviour)) |>
+        mutate(k = factor(k))
+
+    if (scale) {x <- mutate(x, behaviour = scale(behaviour))}
+
+    fit <- withCallingHandlers(
+        mincLmer(
+            as.formula(model),
+            data = x,
+            mask = mask,
+            parallel = c("snowfall", nproc),
+            summary_type = summary_with_singularity
+        ),
+        message = function(m) {
+            if (grepl("singular", conditionMessage(m), ignore.case = TRUE)) {
+                invokeRestart("muffleMessage")
+            }
+        }
+    )
+
+    return(fit)
+}
+```
+
+```{r}
+out <- fit_lmer_model(x = df, nk = 2, measure = "cbcl_ep_ts", model = "filenames ~ behaviour + (1 | k)", mask = mask_file, nproc = 32, scale = TRUE)
+```
+
+```{r}
+mincFDR(mincLmerEstimateDF(fit))
+```
+
+```{r}
 
 nproc <- 32
 
@@ -69,49 +112,44 @@ measure <- "cbcl_ep_ts"
 
 list_models <- vector(mode = "list", length = length(nk_range))
 n_singular <- numeric(length(nk_range))
-for(i in 1:length(nk_range)) {
-  
-  nk <- nk_range[i]
-  
-  # Filter clusters for chosen solution
-  df_clusters_nk <- df_clusters |> 
-    select(filenames = ID, k = all_of(paste0("nk", nk))) |> 
-    mutate(k = factor(k))
-  
-  # Filter behaviours for chosen measure
-  df_behaviour_measure <- df_behaviour_es |> 
-    select(filenames, behaviour = all_of(measure)) |> 
-    filter(!is.na(behaviour))
-  
-  # Create a model input data frame
-  df_model_input <- df_behaviour_measure |> 
-    inner_join(df_clusters_nk, by = "filenames") |> 
-    mutate(filenames = file.path(es_dir, filenames))
-  
-  ti <- Sys.time()
-fit <- withCallingHandlers(
-    mincLmer(
-  filenames ~ behaviour + (1 | k),
-  data = df_model_input,
-  mask = mask_file,
-  parallel = c("snowfall", nproc),
-  summary_type = summary_with_singularity
-),
-    message = function(m) {
-      if (grepl("singular", conditionMessage(m), ignore.case = TRUE)) {
-        invokeRestart("muffleMessage")
-      }
-    }
-  )
-  tf <- Sys.time()
-  print(paste0("Processing time for nk = ", nk, ": ", round(as.numeric(difftime(tf, ti, units = "secs")), 2), " seconds"))
-  
-list_models[[i]] <- fit
+for (i in 1:length(nk_range)) {
+    nk <- nk_range[i]
 
+    # Filter clusters for chosen solution
+    df_clusters_nk <- df_clusters |>
+        select(filenames = ID, k = all_of(paste0("nk", nk))) |>
+        mutate(k = factor(k))
 
+    # Filter behaviours for chosen measure
+    df_behaviour_measure <- df_behaviour_es |>
+        select(filenames, behaviour = all_of(measure)) |>
+        filter(!is.na(behaviour))
+
+    # Create a model input data frame
+    df_model_input <- df_behaviour_measure |>
+        inner_join(df_clusters_nk, by = "filenames") |>
+        mutate(filenames = file.path(es_dir, filenames))
+
+    ti <- Sys.time()
+    fit <- withCallingHandlers(
+        mincLmer(
+            filenames ~ behaviour + (1 | k),
+            data = df_model_input,
+            mask = mask_file,
+            parallel = c("snowfall", nproc),
+            summary_type = summary_with_singularity
+        ),
+        message = function(m) {
+            if (grepl("singular", conditionMessage(m), ignore.case = TRUE)) {
+                invokeRestart("muffleMessage")
+            }
+        }
+    )
+    tf <- Sys.time()
+    print(paste0("Processing time for nk = ", nk, ": ", round(as.numeric(difftime(tf, ti, units = "secs")), 2), " seconds"))
+
+    list_models[[i]] <- fit
 }
-
-
 ```
 
 
