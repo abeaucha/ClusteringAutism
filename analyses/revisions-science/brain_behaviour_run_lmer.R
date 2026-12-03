@@ -110,6 +110,7 @@ measures <- c(
 # Cluster range to analyze
 nk_range <- 2:10
 
+ti <- Sys.time()
 # Iterate over behavioural measures and cluster solutions
 list_models <- vector(mode = "list", length = length(measures))
 names(list_models) <- measures
@@ -152,6 +153,12 @@ for (l in seq_along(list_models)) {
     )
   }
 }
+tf <- Sys.time()
+message(paste0(
+  "Total time taken: ",
+  round(difftime(tf, ti, units = "mins"), 2),
+  " minutes"
+))
 
 # Export results
 output_dir <- file.path(
