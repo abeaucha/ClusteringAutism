@@ -2032,13 +2032,9 @@ out <- map(.x = names(list_cluster_streams_E_norm),
 
 ```
 
-
-### 
+### Export cluster stream stats
 
 ```{r}
-# list_auc_stats_reactome <- list_enrichment_auc_stats |> 
-  # map(.f = function(x) {left_join(x, select(df_reactome, ID = IDBader, B, Name, Root, level), by = "ID")})
-
 
 outfile <- "cluster_streams_auc_stats.csv"
 outfile <- file.path(output_dir, outfile)
@@ -2050,6 +2046,58 @@ df_auc_stats |>
   write_csv(file = outfile)
 ```
 
+### Pathway prevalence in permutations
+
+```{r}
+batch_file <- df_permutation_files$file[1]
+
+# Import permutations enrichment values
+samples_batch <- simplify2array(
+  map(.x = readRDS(file = batch_file), 
+      .f = function(x){x$result$enrichment})
+)
+gc()
+```
+
+```{r}
+b <- 1
+
+mat_sample_b <- samples_batch[,,b]
+
+list_auc_stats_b <- map(.x = list_cluster_streams_ids,
+                        .f = compute_enrichment_auc_stats,
+                        enrichment = mat_E_all,
+                        permutation_files = df_permutation_files$file[1],
+                        normalize = FALSE)
+```
+
+```{r}
+# Create a pathway filter based on complete cases and pathways to keep
+idx_complete <- complete.cases(mat_E_all)
+idx_pathways_keep <- rownames(mat_E_all) %in% pathway_ids_keep
+idx_pathways <- idx_complete & idx_pathways_keep
+
+# Fetch the enrichment values for each cluster stream
+list_cluster_streams_E <- map(.x = list_cluster_streams_ids,
+                              .f = extract_clusters,
+                              x = mat_E_all)
+
+# Compute the AUC statistics for each cluster stream
+list_enrichment_auc_stats <- map(.x = list_cluster_streams_ids,
+                                 .f = compute_enrichment_auc_stats,
+                                 enrichment = mat_E_all,
+                                 permutation_files = df_permutation_files$file[1],
+                                 normalize = FALSE)
+
+# Filter for desired pathways and apply FDR correction
+list_enrichment_auc_stats <- list_enrichment_auc_stats |> 
+  map(.f = function(x) {x[idx_pathways,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+# Filter for desired pathways
+list_cluster_streams_E <- list_cluster_streams_E |> 
+  map(.f = function(x) {x[idx_pathways,]}) 
+```
 
 ## Enrichment curves etc. for PCA pathway subset
 
@@ -2445,6 +2493,12 @@ names(list_auc_maxT_pvals_norm_scaled) <- names(list_auc_stats_norm_scaled)
 
 #### Plot: MaxT p-values vs AUC
 
+```{r}
+ggplot(df_auc_stats_scaled, aes(x = AUC, y = -log10(p.value))) +
+  geom_point() +
+  facet_wrap(~stream, ncol = 7) 
+```
+
 ```{r plt-auc-pvals-maxT-scaled}
 
 df_auc_stats_scaled <- bind_rows(list_auc_stats_scaled, .id = "stream") 
@@ -2636,7 +2690,6 @@ pdf(file = outfile,
 print(plt_maxT_fdr)
 invisible(dev.off())
 ```
-
 
 ## Max enrichment in stream
 
@@ -2920,8 +2973,6 @@ samples_batch <- samples_batch[idx_pathways,,]
 samples_batch <- samples_batch[idx_complete,,]
 ```
 
-
-
 ## PCA
 
 ```{r}
@@ -2980,8 +3031,6 @@ ggplot(df_pca, aes(x = PC1, y = PC2, fill = colour)) +
   # coord_cartesian(xlim = c(-20, 40), ylim = c(-40, 40)) + 
   theme_bw()
 ```
-
-
 
 ```{r}
 B <- 1000
