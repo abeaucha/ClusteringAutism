@@ -95,6 +95,10 @@ Rscript -e 'devtools::install_github("Mouse-Imaging-Centre/RMINC", ref = "57ef91
 echo -e "\nInstalling MRIcrotome from Github..."
 Rscript -e 'devtools::install_github("Mouse-Imaging-Centre/MRIcrotome", upgrade = "never")'
 
+# Install qvalue from Github
+echo -e "\nInstalling qvalue from Github..."
+Rscript -e 'devtools::install_github("jdstorey/qvalue", upgrade = "never")'
+
 # Install Python datatable and pyminc using pip 
 echo -e "\nInstalling python packages using pip..."
 pip3 install -r python_packages_pip.txt
