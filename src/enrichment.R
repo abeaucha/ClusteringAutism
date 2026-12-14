@@ -127,7 +127,7 @@ fetch_gene_homologs <- function(genes, species) {
 
   # Fetch homologs database from JAX
   hom <- read_tsv(
-    "http://www.informatics.jax.org/downloads/reports/HOM_MouseHumanSequence.rpt",
+    "https://www.informatics.jax.org/downloads/reports/HOM_MouseHumanSequence.rpt",
     show_col_types = FALSE
   )
 
