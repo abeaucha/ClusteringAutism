@@ -189,16 +189,17 @@ gene_network <- gene_network |>
 # Construct background set of genes
 message("Building background gene set ...")
 if (is.null(args[["background-file"]])) {
-  background_set <- unique(c(gene_network$gene_A, 
-                             gene_network$gene_B))
+  background_set <- unique(c(gene_network$gene_A, gene_network$gene_B))
 } else {
-  background_set <- read_csv(file = args[["background-file"]], 
-                             show_col_types = FALSE) |>
+  background_set <- read_csv(
+    file = args[["background-file"]],
+    show_col_types = FALSE
+  ) |>
     pull(msg.genes.acronym) |>
-    as.character() |> 
-    unique() |> 
-    fetch_gene_homologs(species = "mouse") |> 
-    filter(!is.na(GeneHuman)) |> 
+    as.character() |>
+    unique() |>
+    fetch_gene_homologs(species = "mouse") |>
+    filter(!is.na(GeneHuman)) |>
     pull(GeneHuman)
 }
 
