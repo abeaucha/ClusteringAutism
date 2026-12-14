@@ -994,48 +994,76 @@ invisible(dev.off())
 
 ## Dev
 
-```{r}
-df_pathways_permutation_only <- df_compare_qvals |> 
-  filter(sig_bin == "Permutation")
+```{r import-permutations}
+batch_file <- df_permutation_files$file[1]
 
-  
-df_pathways_permutation_only |> 
-  pull(colour) |>
-  unique()
-  
+# Import permutations enrichment values
+samples_batch <- simplify2array(
+  map(.x = readRDS(file = batch_file), 
+      .f = function(x){x$result$enrichment})
+)
+gc()
+
+B <- dim(samples_batch)[3]
+```
+
+
+```{r}
+dimnames(samples_batch) <- list(ID = rownames(samples_batch),
+                                cluster_id = colnames(samples_batch),      # e.g. "K-k"
+                                permutation = seq_len(dim(samples_batch)[3]))
+df_enrichment_samples <- samples_batch |> 
+  as.data.frame.table(responseName = "E", stringsAsFactors = FALSE) |> 
+  as_tibble() |> 
+  mutate(permutation = as.integer(permutation))
+
+pathways_all_null <- df_enrichment_samples |> 
+  group_by(ID) |> 
+  summarise(E_sum = sum(E)) |> 
+  ungroup() |> 
+  filter(E_sum == 0) |> 
+  pull(ID)
+
+df_enrichment_samples <- df_enrichment_samples |> 
+  filter(!(ID %in% pathways_all_null)) |> 
+  filter(!is.na(E))
+invisible(gc())
 ```
 
 ```{r}
-df_pathways_permutation_only |> 
-  filter(colour == "darkorchid1", level < 2) |> 
-  select(Name, Root, level) |> 
-  distinct() |> 
-  arrange(level)
+cluster_id_select <- "7-4"
+
+set.seed(123)
+pathway_id_select <- df_enrichment_samples |> 
+  pull(ID) |> 
+  unique() |> 
+  sample(size = 1)
+
+df_enrichment_samples_r_nk_k <- df_enrichment_samples |> 
+  filter(ID == pathway_id_select, 
+         cluster_id == cluster_id_select)
+
+ggplot(df_enrichment_samples_r_nk_k, aes(x = E)) + 
+  geom_histogram()
 ```
 
 ```{r}
-df_pathways_permutation_only |> 
-  filter(colour == "sienna2", level < 2) |> 
-  select(Name, Root, level) |> 
-  distinct() |> 
-  arrange(level)
+df_E_null <- df_enrichment_samples |> 
+  mutate(E_is_null = E == 0) |> 
+  group_by(cluster_id, ID) |> 
+  summarise(num_E_null = sum(E_is_null)) |> 
+  ungroup() |> 
+  mutate(prob_E_null = num_E_null/B) |> 
+  separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE)
+
+df_E_null |> 
+  filter(nk == 7, k == 4) |> 
+  ggplot(aes(x = prob_E_null)) + 
+  geom_histogram() +
+  scale_x_continuous(breaks = seq(0, 1, by = 0.2)) + 
+  theme_bw()
 ```
 
-```{r}
-df_pathways_permutation_only |> 
-  filter(colour == "hotpink2", level < 2) |> 
-  select(Name, Root, level) |> 
-  distinct() |> 
-  arrange(level)
-```
-
-```{r}
-df_pathways_permutation_only |> 
-  filter(colour == "darkslategrey", level < 3) |> 
-  select(Name, Root, level) |> 
-  distinct() |> 
-  arrange(level)
-```
 
 # Are pathways more focused?
 
@@ -2046,57 +2074,491 @@ df_auc_stats |>
   write_csv(file = outfile)
 ```
 
+### Storey pFDR
+
+```{r}
+library(qvalue)
+data("hedenfalk")
+df_hedenfalk <- tibble(p.value = hedenfalk$p) |> 
+  mutate(q.value = p.adjust(p.value, method = "BH"),
+         q.value.storey = qvalue(p.value)$qvalues)
+
+df_hedenfalk
+```
+
+```{r}
+ggplot(df_hedenfalk, aes(x = p.value)) + 
+  geom_histogram()
+```
+
+```{r}
+ggplot(df_hedenfalk, aes(x = -log10(q.value), y = -log10(q.value.storey))) + 
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, col = "red")
+```
+
+```{r}
+tmp <- df_auc_stats |> 
+  filter(stream == "seagreen2") |> 
+  mutate(q.value = p.adjust(p.value, method = "BH"),
+         q.value.storey = qvalue(p.value)$qvalues)
+
+tmp |> 
+  filter(p.value < 1) |> 
+  mutate(q.value.lt1 = p.adjust(p.value, method = "BH")) |> 
+  ggplot(aes(x = -log10(q.value), y = -log10(q.value.lt1))) + 
+  geom_point()
+```
+
+```{r}
+ggplot(filter(tmp, p.value < 1), aes(x = p.value)) + 
+  geom_histogram()
+```
+
+```{r}
+ggplot(tmp, aes(x = -log10(q.value), y = -log10(q.value.storey))) + 
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, col = "red")
+```
+
 ### Pathway prevalence in permutations
 
 ```{r}
-batch_file <- df_permutation_files$file[1]
+file <- "outputs/mouse_enrichment_permutation/cluster_pathway_auc_nulls_1_1000.rds"
+df_auc_stats_permutations <- readRDS(file)
+
+df_auc_stats_permutations <- df_auc_stats_permutations |> 
+  mutate(significant = p.value < 0.05)
+```
+
+For each pathway, how many times is it in the top N?
+
+```{r}
+top_n_thresholds <- seq(10, 100, by = 10)
+
+
+list_top_n <- vector(mode = "list", length = length(list_cluster_streams_ids))
+names(list_top_n) <- names(list_cluster_streams_ids)
+for (l in seq_along(list_top_n)) {
+  
+  df_stream <- df_auc_stats_permutations |> 
+    filter(stream == names(list_cluster_streams_ids[l])) 
+  
+  list_top_n[[l]] <- vector(mode = "list", length = length(top_n_thresholds))
+  for (ll in seq_along(top_n_thresholds)) {
+    list_top_n[[l]][[ll]] <- df_stream |>
+      group_by(permutation_id) |> 
+      top_n(n = -top_n_thresholds[ll], wt = p.value) |> 
+      ungroup() |> 
+      pull(ID) |> 
+      table() |> 
+      enframe(name = "ID", value = "num_top_n") |> 
+      mutate(num_top_n = as.numeric(num_top_n),
+             threshold = top_n_thresholds[ll])
+  }
+  
+  list_top_n[[l]] <- bind_rows(list_top_n[[l]])
+  
+}
+
+df_top_n <- bind_rows(list_top_n, .id = "stream")
+
+df_top_n <- df_top_n |> 
+    mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+```
+
+```{r}
+plt <- df_top_n |> 
+  filter(threshold == 10) |> 
+  ggplot(aes(x = ID, y = num_top_n, fill = stream)) + 
+  geom_col() +
+  facet_grid(stream~.) + 
+  scale_fill_manual(values = names(list_cluster_streams_ids), guide = "none") + 
+  labs(x = "Pathways", y = "Number of permutations",
+       title = "Number of permutations each pathway was in the top 10 most significant pathways") + 
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank(),
+        axis.text.x = element_blank(),
+        axis.ticks.x = element_blank())
+
+outfile <- "cluster_streams_auc_permutations_top_10.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+hist_thresh <- 30
+
+plt <- df_top_n |> 
+  filter(threshold == 10) |> 
+  ggplot(aes(x = num_top_n, fill = stream)) +
+  geom_histogram(col = "grey50", binwidth = 2) +
+  geom_vline(xintercept = hist_thresh, col = "black") +
+  facet_wrap(~stream, ncol = 4) + 
+  scale_fill_manual(values = names(list_cluster_streams_ids), guide = "none") + 
+  labs(x = "Number of permutations", y = NULL) + 
+  theme_bw() 
+
+outfile <- "cluster_streams_auc_permutations_top_10_hist.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+pathways_10_hist_thresh <- df_top_n |> 
+  filter(threshold == 10) |> 
+  filter(num_top_n > hist_thresh) |> 
+  pull(ID) |> 
+  unique()
+
+plt <- df_top_n |> 
+  filter(threshold == 10) |> 
+  filter(ID %in% pathways_10_hist_thresh) |> 
+    ggplot(aes(x = ID, y = num_top_n, fill = stream)) + 
+  geom_col() +
+  facet_grid(stream~.) + 
+  scale_fill_manual(values = names(list_cluster_streams_ids), guide = "none") + 
+  labs(x = "Pathways", y = "Number of permutations",
+       title = "Number of permutations each pathway was in the top 10 most significant pathways",
+       subtitle = "Pathway subset based on counts > 30") + 
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank(),
+        axis.text.x = element_blank(),
+        axis.title.x = element_blank(),
+        axis.ticks.x = element_blank())
+
+outfile <- "cluster_streams_auc_permutations_top_10_thresh.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+df_top_n_10 <- df_top_n |> 
+  filter(threshold == 10) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+plt <- df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+ggplot(aes(x = stream, y = fct_rev(ID), fill = num_top_n)) +
+  geom_tile() +
+  scale_x_discrete(expand = expansion()) +
+  scale_y_discrete(expand = expansion()) +
+  scale_fill_viridis_c(option = "magma") + 
+  labs(x = "Cluster stream", y = "Pathways", 
+       fill = "Number of permutations") +
+  theme_bw() +
+  theme(axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.x = element_text(colour = names(list_cluster_streams_ids)),
+        panel.grid = element_blank())
+  
+outfile <- "cluster_streams_auc_permutations_top_10_thresh_heatmap.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(8, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+df_top_n
+```
+
+```{r}
+df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+  filter(stream == "sienna2") |> 
+  arrange(desc(num_top_n)) |> 
+  filter(num_top_n > 40) 
+```
+
+```{r}
+df_auc_stats_permutations |> 
+  filter(stream == "sienna2") |> 
+  group_by(permutation_id) |> 
+  top_n(n = -10, wt = p.value) |>
+  ungroup()
+```
+
+```{r}
+pathways_sienna2_top <- df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+  filter(stream == "sienna2") |> 
+  arrange(desc(num_top_n)) |> 
+  filter(num_top_n > 40) |> 
+  pull(ID)
+
+permutation_seeds <- df_auc_stats_permutations |> 
+  filter(stream == "sienna2") |> 
+  group_by(permutation_id) |> 
+  top_n(n = -10, wt = p.value) |>
+  ungroup() |> 
+  filter(ID %in% pathways_sienna2_top) |> 
+  group_by(permutation_id) |> 
+  count() |> 
+  arrange(desc(n)) |> 
+  pull(permutation_id)
+
+pathway_i <- 2
+
+permutation_seeds <- df_auc_stats_permutations |> 
+  filter(stream == "sienna2") |> 
+  group_by(permutation_id) |> 
+  top_n(n = -10, wt = p.value) |>
+  ungroup() |> 
+  filter(ID %in% pathways_sienna2_top[pathway_i]) |> 
+  pull(permutation_id)
+
+
+
+idx_sienna2 <- df_clusters$nk5 == 3
+
+mat_sienna2_membership <- matrix(data = FALSE, nrow = nrow(df_clusters), ncol = length(permutation_seeds))
+rownames(mat_sienna2_membership) <- df_clusters$ID
+
+for (i in seq_along(permutation_seeds)) {
+  
+  # Sample rows (models) while keeping all labels fixed
+  set.seed(permutation_seeds[i])
+  idx_sample <- sample(seq_len(nrow(df_clusters)),
+                       size = nrow(df_clusters),
+                       replace = FALSE)
+  
+  models_sample_sienna2 <- df_clusters$ID[idx_sample][idx_sienna2]
+  
+  mat_sienna2_membership[,i] <- df_clusters$ID %in% models_sample_sienna2
+}
+
+
+colnames(mat_sienna2_membership) <- paste0("S", permutation_seeds)
+
+mat_sienna2_membership_num <- mat_sienna2_membership |> 
+  as.numeric() |> 
+  matrix(nrow = nrow(mat_sienna2_membership),
+         ncol = ncol(mat_sienna2_membership))
+rownames(mat_sienna2_membership_num) <- rownames(mat_sienna2_membership)
+colnames(mat_sienna2_membership_num) <- colnames(mat_sienna2_membership)
+
+hc_models_out <- hclust(dist(mat_sienna2_membership_num))
+hc_seeds_out <- hclust(dist(t(mat_sienna2_membership_num)))
+
+
+plt <- mat_sienna2_membership |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "seed", values_to = "membership") |> 
+  mutate(seed = factor(seed, levels = hc_seeds_out$labels[hc_seeds_out$order]),
+         ID = factor(ID, levels = hc_models_out$labels[hc_models_out$order])) |> 
+  ggplot(aes(x = seed, y = ID, fill = membership)) + 
+  geom_tile(col = "grey80") +
+  scale_fill_manual(values = c("white", "red")) +
+  labs(x = "Permutations", y = "Models") +
+  theme_bw() +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank(),
+        axis.text.y = element_text(size = 6))
+
+outfile <- paste0("sienna2_membership_heatmap_", pathway_i, ".pdf")
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(8, "in"),
+    height = unit(10, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+  select(-threshold) |> 
+  pivot_wider(id_cols = "ID", names_from = "stream", values_from = "num_top_n")
+```
+
+```{r}
+df_auc_stats_permutations_counts <- df_auc_stats_permutations |> 
+  group_by(ID, stream) |> 
+  summarise(n_significant = sum(significant)) |>  
+  ungroup()
+
+tmp <- df_auc_stats_permutations_counts |> 
+  filter(stream == "seagreen2")
+
+
+```
+
+```{r}
+set.seed(123)
+pathway_sample <- df_auc_stats_permutations |> 
+  pull(ID) |> 
+  unique() |> 
+  sample(size = 1)
+
+
+df_auc_stats_permutations |> 
+  filter(stream == "seagreen2", 
+         ID == pathway_sample) |> 
+  ggplot(aes(x = AUC, y = -log10(p.value))) + 
+  geom_point()
+```
+
+### Permutations without AndR
+
+```{r}
+file <- file.path(enrichment_dir, "permutations_no_andr", "cluster_pathway_enrichment_permutations_1_1000.rds")
 
 # Import permutations enrichment values
-samples_batch <- simplify2array(
-  map(.x = readRDS(file = batch_file), 
+samples_batch_no_andr <- simplify2array(
+  map(.x = readRDS(file = file), 
       .f = function(x){x$result$enrichment})
 )
 gc()
+
+idx_no_andr <- colnames(mat_E_all) %in% colnames(samples_batch_no_andr)
+mat_E_all_no_andr <- mat_E_all[,idx_no_andr]
+
+list_cluster_streams_ids_no_andr <- list_cluster_streams_ids[names(list_cluster_streams_ids) != "sienna2"]
 ```
 
 ```{r}
-b <- 1
-
-mat_sample_b <- samples_batch[,,b]
-
-list_auc_stats_b <- map(.x = list_cluster_streams_ids,
-                        .f = compute_enrichment_auc_stats,
-                        enrichment = mat_E_all,
-                        permutation_files = df_permutation_files$file[1],
-                        normalize = FALSE)
-```
-
-```{r}
-# Create a pathway filter based on complete cases and pathways to keep
-idx_complete <- complete.cases(mat_E_all)
-idx_pathways_keep <- rownames(mat_E_all) %in% pathway_ids_keep
-idx_pathways <- idx_complete & idx_pathways_keep
-
-# Fetch the enrichment values for each cluster stream
-list_cluster_streams_E <- map(.x = list_cluster_streams_ids,
-                              .f = extract_clusters,
-                              x = mat_E_all)
-
 # Compute the AUC statistics for each cluster stream
-list_enrichment_auc_stats <- map(.x = list_cluster_streams_ids,
-                                 .f = compute_enrichment_auc_stats,
-                                 enrichment = mat_E_all,
-                                 permutation_files = df_permutation_files$file[1],
-                                 normalize = FALSE)
+list_enrichment_auc_stats_no_andr <- map(.x = list_cluster_streams_ids_no_andr,
+                                         .f = compute_enrichment_auc_stats,
+                                         enrichment = mat_E_all_no_andr,
+                                         permutation_files = file,
+                                         normalize = FALSE)
 
 # Filter for desired pathways and apply FDR correction
-list_enrichment_auc_stats <- list_enrichment_auc_stats |> 
+list_enrichment_auc_stats_no_andr <- list_enrichment_auc_stats_no_andr |> 
   map(.f = function(x) {x[idx_pathways,]}) |> 
   map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+```
 
-# Filter for desired pathways
-list_cluster_streams_E <- list_cluster_streams_E |> 
-  map(.f = function(x) {x[idx_pathways,]}) 
+```{r}
+# Combine raw AUC stats
+df_auc_stats_no_andr <- bind_rows(list_enrichment_auc_stats_no_andr, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids_no_andr))) |> 
+  mutate(q_significant = q.value < 0.1)
+```
+
+```{r}
+
+df_auc_stats_rm_andr <- df_auc_stats |> 
+  mutate(stream = as.character(stream)) |> 
+  filter(stream != "sienna2") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids_no_andr)))
+
+# Plot raw AUC vs p-values
+plt_auc_pvals_rm_andr <- ggplot(df_auc_stats_rm_andr, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized) with AndR") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# Plot norm AUC vs p-values
+plt_auc_pvals_no_andr <- ggplot(df_auc_stats_no_andr, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized) without AndR") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_andr_compare <- (plt_auc_pvals_rm_andr / plt_auc_pvals_no_andr) +
+  plot_annotation(caption = "Solid coloured points: q < 0.1")
+
+outfile <- "cluster_streams_auc_pvals_andr_compare.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_andr_compare)
+invisible(dev.off())
+```
+
+```{r}
+df_auc_stats_compare_andr <- inner_join(df_auc_stats_no_andr |> 
+             rename(AUC.no.andr = AUC, p.value.no.andr = p.value, q.value.no.andr = q.value),
+           df_auc_stats_rm_andr,
+           by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids_no_andr)))
+  # mutate(q_significant = q.value < 0.1)
+
+plt_andr_compare_pvals <- ggplot(df_auc_stats_compare_andr, 
+                          aes(x = -log10(p.value), y = -log10(p.value.no.andr),
+                              col = stream, group = stream)) + 
+  geom_point(size = 0.8) +
+  geom_abline(intercept = 0, slope = 1, col = "red") +
+    facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  labs(x = "p-values with AndR (-log10)", 
+       y = "p-values without AndR (-log10)",
+       title = "Comparison of p-values") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_andr_compare_qvals <- ggplot(df_auc_stats_compare_andr, 
+                          aes(x = -log10(q.value), y = -log10(q.value.no.andr),
+                              col = stream, group = stream)) + 
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, col = "red") +
+    facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  labs(x = "q-values with AndR (-log10)", 
+       y = "q-values without AndR (-log10)",
+       title = "Comparison of q-values") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_pvals_qvals_andr_compare <- (plt_andr_compare_pvals / plt_andr_compare_qvals) +
+  plot_annotation(title = "Comparison between permutations with and without AndR")
+
+outfile <- "cluster_streams_pvals_qvals_andr_compare.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_pvals_qvals_andr_compare)
+invisible(dev.off())
 ```
 
 ## Enrichment curves etc. for PCA pathway subset
