@@ -27,8 +27,8 @@ option_list <- list(
   ),
   make_option(
     "--background-file",
-    type = "character",
-    default = "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
+    type = "character"
+    # default = "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
   ),
   make_option(
     "--modules-file",
@@ -156,19 +156,6 @@ clusters <- clusters |>
 # Import Bader Reactome pathway modules
 modules <- importMsigDBGMT(args[["modules-file"]])
 
-# Construct background set of genes
-message("Building background gene set ...")
-background_set <- read_csv(
-  file = args[["background-file"]],
-  show_col_types = FALSE
-) |>
-  pull(msg.genes.acronym) |>
-  as.character() |>
-  unique() |>
-  fetch_gene_homologs(species = "mouse") |>
-  filter(!is.na(GeneHuman)) |>
-  pull(GeneHuman)
-
 # Compute gene interaction network for all genes in clusters
 message("Building gene interaction network ...")
 gene_network <- build_gene_interaction_network(
@@ -198,6 +185,22 @@ gene_network <- gene_network |>
   ) |>
   select(-gene_B) |>
   rename(gene_B = GeneHuman)
+
+# Construct background set of genes
+message("Building background gene set ...")
+if (is.null(args[["background-file"]])) {
+  background_set <- unique(c(gene_network$gene_A, 
+                             gene_network$gene_B))
+} else {
+  background_set <- read_csv(file = args[["background-file"]], 
+                             show_col_types = FALSE) |>
+    pull(msg.genes.acronym) |>
+    as.character() |> 
+    unique() |> 
+    fetch_gene_homologs(species = "mouse") |> 
+    filter(!is.na(GeneHuman)) |> 
+    pull(GeneHuman)
+}
 
 message("Running permutations for cluster enrichment analysis ...")
 ti <- Sys.time()
@@ -233,36 +236,3 @@ if (simplify) {
   outfile <- file.path(output_dir, outfile)
   saveRDS(results, file = outfile)
 }
-
-# if (simplify) {
-#   
-#   successful <- Filter(
-#     function(x) x$success,
-#     results
-#   )
-#   
-#   if (length(successful) == 0L) {
-#     stop("All permutations failed.")
-#   }
-#   
-#   enrichment_array <- simplify2array(
-#     lapply(successful, function(x) {
-#       x$result$enrichment
-#     })
-#   )
-#   
-#   p_array <- simplify2array(
-#     lapply(successful, function(x) {
-#       x$result$`p-values`
-#     })
-#   )
-#   
-#   outfile <- "cluster_pathway_enrichment_permutations.rds"
-#   outfile <- file.path(output_dir, outfile)
-#   saveRDS(
-#     list("enrichment" = enrichment_array,
-#          "p-values" = p_array,
-#          "seeds" = vapply(successful, `[[`, integer(1), "seed")),
-#     file = outfile
-#   )
-# }
