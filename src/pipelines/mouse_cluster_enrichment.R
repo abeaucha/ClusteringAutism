@@ -29,8 +29,8 @@ option_list <- list(
   ),
   make_option(
     "--background-file",
-    type = "character",
-    default = "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
+    type = "character"
+    # default = "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
   ),
   make_option(
     "--modules-file",
@@ -45,8 +45,13 @@ option_list <- list(
   make_option(
     "--gene-score", 
     type = "numeric",
-    default = 950)
-  
+    default = 950
+    ),
+  make_option(
+    "--export-gene-network",
+    type = "character",
+    default = "true"
+  )
 )
 
 
@@ -70,11 +75,12 @@ args <- parse_args(OptionParser(option_list = option_list))
 # args <- list(
 #   "pipeline-dir" = "data/mouse/derivatives/v3/",
 #   "params-id" = "107",
-#   "background-file" = "data/enrichment/sagittal_gene_table_normalized_filtered.csv",
 #   "modules-file" = "data/enrichment/Human_Reactome_June_01_2025_symbol.gmt",
 #   "models" = "model_names.csv",
-#   "gene-score" = 950
+#   "gene-score" = 950,
+#   "export-gene-network" = "true"
 # )
+# args[["background-file"]] <- "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
 
 pipeline_dir <- args[["pipeline-dir"]]
 
@@ -124,16 +130,6 @@ clusters <- clusters |>
 # Import Bader Reactome pathway modules
 modules <- importMsigDBGMT(args[["modules-file"]])
 
-# Construct background set of genes
-message("Building background gene set ...")
-background_set <- read_csv(file = args[["background-file"]], show_col_types = FALSE) |>
-  pull(msg.genes.acronym) |>
-  as.character() |> 
-  unique() |> 
-  fetch_gene_homologs(species = "mouse") |> 
-  filter(!is.na(GeneHuman)) |> 
-  pull(GeneHuman)
-
 # Compute gene interaction network for all genes in clusters
 message("Building gene interaction network ...")
 gene_network <- build_gene_interaction_network(
@@ -161,6 +157,29 @@ gene_network <- gene_network |>
   select(-gene_B) |> 
   rename(gene_B = GeneHuman)
 
+# Construct background set of genes
+message("Building background gene set ...")
+if (is.null(args[["background-file"]])) {
+  background_set <- unique(c(gene_network$gene_A, 
+                             gene_network$gene_B))
+} else {
+  background_set <- read_csv(file = args[["background-file"]], 
+                             show_col_types = FALSE) |>
+    pull(msg.genes.acronym) |>
+    as.character() |> 
+    unique() |> 
+    fetch_gene_homologs(species = "mouse") |> 
+    filter(!is.na(GeneHuman)) |> 
+    pull(GeneHuman)
+}
+
+# Export gene network if requested
+if (args[["export-gene-network"]] == "true") {
+  outfile <- "cluster_gene_network.csv"
+  outfile <- file.path(output_dir, outfile)
+  write_csv(gene_network, file = outfile)
+}
+
 # Evaluate cluster enrichment analysis
 enrichment <- compute_cluster_enrichment(clusters = clusters,
                                          gene_network = gene_network,
@@ -170,7 +189,6 @@ enrichment <- compute_cluster_enrichment(clusters = clusters,
                                          nk_max = nk_max)
 
 # Export enrichment data
-outfile <- "cluster_pathway_enrichment"
-outfile <- paste0(outfile, ".csv")
+outfile <- "cluster_pathway_enrichment.csv"
 outfile <- file.path(output_dir, outfile)
 write_csv(enrichment, file = outfile)
