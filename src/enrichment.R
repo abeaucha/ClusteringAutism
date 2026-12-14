@@ -369,7 +369,6 @@ get_module_sizes <- function(
 
 
 
-
 #' Compute Reactome pathway enrichment for all clusters
 #'
 #' @param clusters (tibble) Cluster labels for all models across all clustering
@@ -385,7 +384,7 @@ get_module_sizes <- function(
 #' @param equal_clusters (logical scalar) Option to sample models into clusters 
 #' of equal size for enrichment permutation
 #'
-#' @returns
+#' @returns (tibble)
 compute_cluster_enrichment <- function(
     clusters,
     gene_network,
