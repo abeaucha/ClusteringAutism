@@ -216,16 +216,19 @@ df_reactome_multiple <- df_reactome_multiple |>
 df_reactome <- bind_rows(df_reactome_unique, df_reactome_multiple)
 
 # Pathways to keep
-pathway_ids_keep <- df_reactome %>% 
-  filter(Root != "Disease") |> 
-  filter(B > 10) %>% 
-  pull(IDBader)
+# pathway_ids_keep <- df_reactome %>% 
+#   filter(Root != "Disease") |> 
+#   filter(B > 10) %>% 
+#   pull(IDBader)
 ```
 
 ```{r import-mouse-cluster-labs}
 file <- file.path(PROJECTPATH, "figures/v3/resources", "MICe_cluster_labels_colours.xlsx")
 df_mouse_cluster_labels <- readxl::read_excel(file)
 ```
+
+
+# Comparing background gene sets
 
 ```{r import-enrichment}
 enrichment_dir <- file.path(PROJECTPATH, "data/mouse/derivatives/v3/107/enrichment/StringDB_12.0_Bader_2025/950")
@@ -246,6 +249,188 @@ cluster_lvls <- df_enrichment |>
 df_enrichment <- df_enrichment |> 
   mutate(cluster_id = factor(cluster_id, levels = cluster_lvls))
 
+n_pathways_total <- df_enrichment |> 
+  pull(ID) |> 
+  unique() |> 
+  length()
+
+message(paste0("There are ", n_pathways_total, " pathways in total"))
+```
+
+```{r import-enrichment}
+# Identify pathways that are not represented in our model set
+pathway_ids_excl <- df_enrichment |> 
+  filter(is.na(E)) |> 
+  pull(ID) |> 
+  unique() 
+
+# Number of excluded pathways
+n_pathways_excl <- length(pathway_ids_excl)
+
+# Filter Reactome info for excluded pathways
+df_reactome_excl <- df_reactome |> 
+  filter(IDBader %in% pathway_ids_excl)
+
+message(paste0("There are ", n_pathways_excl, " pathways not represented in our model set"))
+```
+
+```{r}
+df_reactome_root_totals <- df_reactome |> 
+  group_by(Root) |> 
+  count() |> 
+  ungroup() |> 
+  rename(n_root_total = n)
+
+df_reactome_excl |> 
+  group_by(Root) |> 
+  count() |> 
+  ungroup() |> 
+  right_join(df_reactome_root_totals, by = "Root") |> 
+  mutate(n = ifelse(is.na(n), 0, n)) |> 
+  mutate(percent_root = round(n/n_root_total, 3)) |> 
+  arrange(desc(n))
+```
+
+```{r}
+df_reactome |> 
+  filter(!(IDBader %in% pathway_ids_excl)) |> 
+  group_by(Root) |> 
+  count() |> 
+  ungroup() |> 
+  right_join(df_reactome_root_totals, by = "Root") |> 
+  mutate(n = ifelse(is.na(n), 0, n)) |> 
+  mutate(percent_root = round(n/n_root_total, 3)) |> 
+  arrange(desc(n))
+```
+
+```{r}
+# Identify pathways that are represented in our model set
+pathway_ids_incl <- df_enrichment |> 
+  filter(!is.na(E)) |> 
+  pull(ID) |> 
+  unique() 
+
+pathway_ids_keep <- df_reactome |> 
+  filter(IDBader %in% pathway_ids_incl)  |> 
+  filter(Root != "Disease") |> 
+  filter(B > 10) |> 
+  pull(IDBader) |> 
+  unique()
+```
+
+
+```{r}
+enrichment_dir_full_bg <- file.path(PROJECTPATH, "data/mouse/derivatives/v3/107/enrichment_full_background/StringDB_12.0_Bader_2025/950")
+
+# Import enrichment data
+enrichment_file <- "cluster_pathway_enrichment.csv"
+enrichment_file_full_bg <- file.path(enrichment_dir_full_bg, enrichment_file)
+df_enrichment_full_bg <- read_csv(enrichment_file_full_bg, show_col_types = FALSE)
+
+nrow(df_enrichment_full_bg)
+```
+
+```{r}
+df_enrichment_full_bg |> 
+  filter(ID %in% pathway_ids_keep) |> 
+  group_by(cluster_id) |> 
+  mutate(q.value = p.adjust(P.Value, method = "BH")) |> 
+  ungroup() |> 
+  ggplot(aes(x = -log10(P.Value), y = -log10(q.value))) + 
+  geom_point() +
+  geom_abline(col = "red")
+```
+
+
+
+
+```{r}
+df_E_compare <- df_enrichment |> 
+  filter(ID %in% pathway_ids_keep) |> 
+  select(ID, cluster_id, E, pval = P.Value) |> 
+  inner_join(df_enrichment_full_bg |> 
+               filter(ID %in% pathway_ids_keep) |> 
+               select(ID, cluster_id, E_full_bg = E, pval_full_bg = P.Value),
+             by = c("ID", "cluster_id")) |> 
+  group_by(cluster_id) |> 
+  mutate(qval = p.adjust(pval, method = "BH"),
+         qval_full_bg = p.adjust(pval_full_bg, method = "BH")) |> 
+  ungroup() |> 
+  separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+  mutate(nk = as.integer(nk), k = as.integer(k))
+
+
+plt_compare_bg_E <- df_E_compare |> 
+  filter(E != 0) |> 
+  ggplot(aes(x = log2(E_full_bg), y = log2(E))) + 
+  geom_point(size = 0.2, alpha = 0.2) +
+  geom_hline(yintercept = 0, col = "red") + 
+  geom_vline(xintercept = 0, col = "red") + 
+  geom_abline(slope = 1, col = "blue") + 
+  coord_equal(xlim = c(-4, 8), ylim = c(-4, 8)) + 
+  scale_x_continuous(breaks = seq(-10, 10, by = 2)) + 
+  scale_y_continuous(breaks = seq(-10, 10, by = 2)) + 
+  labs(x = "log2(E) (Protein-coding)",
+       y = "log2(E) (String)",
+       title = "Fold-enrichment") +
+  theme_bw()
+
+plt_compare_bg_pval <- df_E_compare |> 
+  filter(E != 0) |>
+  ggplot(aes(x = -log10(pval_full_bg), y = -log10(pval))) + 
+  geom_point(size = 0.2, alpha = 0.5) +
+  geom_abline(col = "blue") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  labs(x = "-log10(p-value) (Protein-coding)",
+       y = "-log10(p-value) (String)",
+       title = "p-values") +
+  theme_bw()
+
+plt_compare_bg_qval <- df_E_compare |> 
+  filter(E != 0) |>
+  ggplot(aes(x = -log10(qval_full_bg), y = -log10(qval))) + 
+  geom_point(size = 0.2, alpha = 0.5) +
+  geom_abline(col = "blue") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  labs(x = "-log10(q-value) (Protein-coding)",
+       y = "-log10(q-value) (String)",
+       title = "q-values") +
+  theme_bw()
+
+pw_compare_bg <- (plt_compare_bg_E | plt_compare_bg_pval | plt_compare_bg_qval) +
+  plot_annotation(title = "Comparison between protein-coding (x) and String network (y) backgrounds")
+
+
+outfile <- "enrichment_bg_comparison.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(5, "in"))
+print(pw_compare_bg)
+invisible(dev.off())
+```
+
+
+
+```{r}
+df_E_compare |> 
+  filter(qval_full_bg < 0.05, qval < 0.05) |> 
+  nrow()
+```
+
+```{r}
+df_E_compare |> 
+  filter(qval_full_bg >= 0.05, qval < 0.05) |>
+  group_by(nk) |> 
+  count() |> 
+  arrange(nk)
+```
+
+
+
+```{r import-enrichment}
 # Build matrix of enrichment values
 mat_E_all <- df_enrichment |> 
   select(ID, cluster_id, E) |> 
@@ -296,6 +481,162 @@ idx_pathways <- rownames(mat_p_permutations_all) %in% pathway_ids_keep
 mat_p_permutations <- mat_p_permutations_all[idx_pathways,]
 ```
 
+
+```{r import-enrichment-full-bg}
+# Build matrix of enrichment values
+mat_E_all_full_bg <- df_enrichment_full_bg |> 
+  select(ID, cluster_id, E) |> 
+  pivot_wider(id_cols = "ID", names_from = "cluster_id", values_from = "E") |> 
+  arrange(ID) |> 
+  column_to_rownames("ID") |> 
+  as.matrix()
+
+# Build matrix of enrichment values
+mat_p_hypergeom_all_full_bg <- df_enrichment_full_bg |> 
+  select(ID, cluster_id, P.Value) |> 
+  pivot_wider(id_cols = "ID", names_from = "cluster_id", values_from = "P.Value") |> 
+  arrange(ID) |> 
+  column_to_rownames("ID") |> 
+  as.matrix()
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_E_all_full_bg) %in% pathway_ids_keep
+mat_E_full_bg <- mat_E_all_full_bg[idx_pathways,]
+mat_p_hypergeom_full_bg <- mat_p_hypergeom_all_full_bg[idx_pathways,]
+```
+
+```{r compute-enrichment-permutation-pvals-full-bg}
+# Get permutation files
+permutations_dir_full_bg <- file.path(enrichment_dir_full_bg, "permutations")
+df_permutation_files_full_bg <- tibble(file = list.files(permutations_dir_full_bg)) |> 
+  mutate(seed_start = file |> 
+           str_remove("cluster_pathway_enrichment_permutations_") |> 
+           str_remove("_[0-9]+.rds") |> 
+           as.integer(),
+         seed_end = file |> 
+           str_remove("cluster_pathway_enrichment_permutations_[0-9]+_") |> 
+           str_remove(".rds") |> 
+           as.integer()) |> 
+  mutate(file = file.path(permutations_dir_full_bg, file)) |> 
+  mutate(B = seed_end - seed_start + 1) |> 
+  filter(seed_start != 9001) |> 
+  arrange(seed_start)
+
+# Get the number of permutations
+B <- df_permutation_files |> pull(B) |> sum()
+
+# Compute empirical p-values based on permutation samples
+mat_p_permutations_all_full_bg <- compute_batched_pvalues(x = mat_E_all_full_bg, 
+                                                  batch_files = df_permutation_files_full_bg$file)
+
+# Filter for pathway subset
+mat_p_permutations_full_bg <- mat_p_permutations_all_full_bg[idx_pathways,]
+```
+
+
+```{r build-enrichment-permutation-stats}
+# Put together p-values and q-values for permutation-based stats
+
+# Smallest possible p-value
+pvals_permute_min <- 1/(B + 1)
+
+df_permutation_pvals <- mat_p_permutations |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "p.value") 
+
+# Correct permutation p-values for MC
+mat_q_permutations <- apply(mat_p_permutations, MARGIN = 2, FUN = p.adjust, method = "BH")
+
+# Convert permutations q-value data to long data frame
+df_permutation_qvals <- mat_q_permutations |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "q.value") 
+
+# Join p-values and q-values
+df_permutation_stats <- inner_join(df_permutation_pvals, 
+                                   df_permutation_qvals, 
+                                   by = c("ID", "cluster_id"))
+```
+
+
+```{r build-enrichment-permutation-stats}
+# Put together p-values and q-values for permutation-based stats
+
+df_permutation_pvals_full_bg <- mat_p_permutations_full_bg |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "p.value") 
+
+# Correct permutation p-values for MC
+mat_q_permutations_full_bg <- apply(mat_p_permutations_full_bg, MARGIN = 2, FUN = p.adjust, method = "BH")
+
+# Convert permutations q-value data to long data frame
+df_permutation_qvals_full_bg <- mat_q_permutations_full_bg |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "q.value") 
+
+# Join p-values and q-values
+df_permutation_stats_full_bg <- inner_join(df_permutation_pvals_full_bg, 
+                                   df_permutation_qvals_full_bg, 
+                                   by = c("ID", "cluster_id"))
+```
+
+```{r combine-permutation-hypergeom}
+# Combine permutation and hypergeometric stats
+df_compare_bg <- inner_join(
+  df_permutation_stats |> 
+    rename(p.value.string.bg = p.value,
+           q.value.string.bg = q.value),
+  df_permutation_stats_full_bg |> 
+    rename(p.value.full.bg = p.value,
+           q.value.full.bg = q.value),
+  by = c("ID", "cluster_id")
+)
+
+# Add enrichment statistics to p-values
+df_compare_bg <- df_compare_bg |> 
+  left_join(df_enrichment |> 
+              select(ID, cluster_id, E.string.bg = E),
+            by = c("ID", "cluster_id")) |> 
+  left_join(df_enrichment_full_bg |> 
+              select(ID, cluster_id, E.full.bg = E),
+            by = c("ID", "cluster_id")) 
+
+cluster_group_colours <- df_mouse_cluster_labels |>
+  pull(colour) |> 
+  unique()
+
+# Join mouse cluster label information
+df_compare_bg <- df_compare_bg |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours))
+
+# Extract nk and k from cluster_id
+df_compare_bg <- df_compare_bg |> 
+  separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+  mutate(nk = as.integer(nk), k = as.integer(k)) 
+
+# Join with Reactome information
+df_compare_bg <- df_compare_bg |> 
+  left_join(df_reactome |> 
+              select(ID = IDBader, Name, Parent, Root, level, B),
+  by = "ID") 
+```
+
+
+```{r}
+ggplot(df_compare_bg, aes(x = -log10(p.value.full.bg), y = -log10(p.value.string.bg))) + 
+  geom_point() +
+  coord_equal(xlim = c(0, 4), ylim = c(0, 4)) + 
+  theme_bw()
+
+ggplot(df_compare_bg, aes(x = -log10(q.value.full.bg), y = -log10(q.value.string.bg))) + 
+  geom_point() +
+  coord_equal(xlim = c(0, 4), ylim = c(0, 4)) + 
+  theme_bw()
+```
+
+
+
 ```{r define-human-matches}
 # Mouse clusters with human matches (these are "new" cluster labels)
 clusters_human_match <- c("2-1", "3-1", "4-1", "5-1", "6-1", "7-1", "8-1", 
@@ -344,17 +685,20 @@ df_hypergeometric_pvals <- mat_p_hypergeom |>
   as_tibble(rownames = "ID") |> 
   pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "p.value")  
 
+# Correct hypergeometric p-values for MC
+mat_q_hypergeom <- apply(mat_p_hypergeom, MARGIN = 2, FUN = p.adjust, method = "BH")
+
 # Get hypergeometric q-values across full range
-df_hypergeometric_qvals_full <- df_enrichment |>
-  filter(ID %in% pathway_ids_keep) |> 
-  select(ID, cluster_id, q.value.full = adj.P.Val)
+df_hypergeometric_qvals_full <- mat_q_hypergeom |>
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "q.value.full")  
 
 # Compute hypergeometric q-values based on clamped p-values
 df_hypergeometric_qvals <- df_enrichment |>
   filter(ID %in% pathway_ids_keep) |> 
   mutate(P.Value = ifelse(P.Value < pvals_permute_min, pvals_permute_min, P.Value)) |>
   group_by(cluster_id) |>
-  mutate(q.value = p.adjust(P.Value, method = "fdr")) |>
+  mutate(q.value = p.adjust(P.Value, method = "BH")) |>
   ungroup() |>
   select(ID, cluster_id, q.value)
 
@@ -426,6 +770,7 @@ plt_null_pvals_full <- ggplot(df_compare_nulls,
   geom_point(size = 0.2) + 
   geom_vline(xintercept = -log10(0.05), col = "red") + 
   geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(ylim = c(0, 4)) + 
   scale_x_continuous(breaks = seq(0, 100, by = 10)) + 
   labs(x = "Hypergeometric Test p-value (-log10)",
        y = "Permutation p-value (-log10)",
@@ -474,6 +819,7 @@ plt_null_qvals_full <- ggplot(df_compare_nulls,
   geom_point(size = 0.2) + 
   geom_vline(xintercept = -log10(0.05), col = "red") + 
   geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(ylim = c(0, 4)) + 
   scale_x_continuous(breaks = seq(0, 100, by = 10)) + 
   labs(x = "Hypergeometric Test q-value (-log10)",
        y = "Permutation q-value (-log10)",
@@ -1007,7 +1353,6 @@ gc()
 B <- dim(samples_batch)[3]
 ```
 
-
 ```{r}
 dimnames(samples_batch) <- list(ID = rownames(samples_batch),
                                 cluster_id = colnames(samples_batch),      # e.g. "K-k"
@@ -1063,7 +1408,6 @@ df_E_null |>
   scale_x_continuous(breaks = seq(0, 1, by = 0.2)) + 
   theme_bw()
 ```
-
 
 # Are pathways more focused?
 

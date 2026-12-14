@@ -1,0 +1,3746 @@
+---
+title: "Analysis of mouse pathway enrichment using permutation resampling"
+format: html
+editor: visual
+---
+
+# Initialization
+
+```{r packages}
+suppressPackageStartupMessages(library(tidyverse))
+suppressPackageStartupMessages(library(doParallel))
+suppressPackageStartupMessages(library(foreach))
+suppressPackageStartupMessages(library(patchwork))
+```
+
+```{r functions}
+SRCPATH <- Sys.getenv("SRCPATH")
+PROJECTPATH <- Sys.getenv("PROJECTPATH")
+
+source(file.path(SRCPATH, "enrichment.R"))
+
+
+#' Compute empirical p-values
+#'
+#' @param x An array-like object of rank p (e.g. vector or matrix)
+#' @param samples An array-like object of rank p+1, with the added dimension
+#' containing null samples of x
+#' @param normalize Option to normalize tail sums for p-values
+#'
+#' @returns An array-like object of the same size as x containing p-values
+compute_empirical_pvalues <- function(x, samples, normalize = TRUE) {
+  
+  if (is.null(dim(samples))) {
+    n_dims <- 1
+    n_samples <- length(samples)
+    x_rep <- rep(x, n_samples)
+    pvals <- sum(samples >= x_rep)
+  } else {
+    n_dims <- length(dim(samples))
+    n_samples <- dim(samples)[n_dims]
+    x_rep <- array(rep(as.vector(x), times = n_samples),
+                   dim = dim(samples))
+    pvals <- rowSums(samples >= x_rep, dims = n_dims-1)
+  }
+  
+  if (normalize) {
+    pvals <- (pvals + 1)/(n_samples + 1)
+  }
+  
+  return(pvals)
+}
+
+
+#' Compute empirical p-values from batches of samples
+#'
+#' @param x An array-like object of rank p
+#' @param batch_files (character vector) Files (RDS) containing permutation samples
+#' of the same size as x
+#' @param transform (function) Optional function to transform x and batch samples
+#' @param ... Optional arguments to transform function
+#'
+#' @returns An array of p-values of the same size as x
+compute_batched_pvalues <- function(x, batch_files, transform = identity, ...) {
+  
+  x <- transform(x, ...)
+  
+  B <- 0
+  if (is.null(dim(x))) {
+    tail_sum <- numeric(length(x))
+  } else {
+    tail_sum <- matrix(data = 0, nrow = nrow(x), ncol = ncol(x))
+  }
+  for (i in 1:length(batch_files)) {
+    
+    message(paste("On batch", i, "of", length(batch_files), "..."))
+    
+    # Import permutations enrichment values
+    samples_batch <- simplify2array(
+      map(.x = readRDS(file = batch_files[i]), 
+          .f = function(x){x$result$enrichment})
+    )
+    gc()
+    
+    B_batch <- dim(samples_batch)[length(dim(samples_batch))]
+    
+    samples_batch <- apply(X = samples_batch, MARGIN = 3, FUN = transform, ...)
+    
+    # Compute tail sum for batch
+    tail_sum_batch <- compute_empirical_pvalues(x = x, samples = samples_batch, 
+                                                normalize = FALSE)
+    
+    # Update tail sum and number of samples
+    tail_sum <- tail_sum + tail_sum_batch
+    B <- B + B_batch
+    
+  }
+  
+  # Compute p-values  
+  pvals <- (tail_sum + 1)/(B + 1)
+  rownames(pvals) <- rownames(x)
+  colnames(pvals) <- colnames(x)
+  
+  gc()
+  
+  return(pvals)
+  
+}
+
+
+
+compute_maxT_pvalues <- function(x, samples) {
+
+if (length(x) != nrow(samples)) {stop()}
+  
+samples_max <- samples |> 
+  apply(MARGIN = 2, max) |> 
+  rep(each = length(x)) |> 
+  matrix(nrow = length(x), ncol = ncol(samples))
+
+pvals <- compute_empirical_pvalues(x = x, samples = samples_max)
+names(pvals) <- names(x)
+  
+return(pvals)
+
+}
+
+```
+
+```{r}
+output_dir <- file.path("outputs", "mouse_enrichment_permutation_full_bg")
+if (!dir.exists(output_dir)) {dir.create(output_dir, recursive = TRUE)}
+```
+
+# Import
+
+```{r import-reactome-hierarchy}
+# Path to Reactome hierarchy file
+reactome_hierarchy <- file.path(PROJECTPATH,  "data/enrichment/reactome_hierarchy.csv")
+
+# Import Reactome hierarchy
+df_reactome_hierarchy <- read_csv(reactome_hierarchy, show_col_types = FALSE)
+
+# Initialize tree levels for root pathways
+df_reactome_hierarchy <- df_reactome_hierarchy %>% 
+  mutate(level = ifelse(is.na(ParentID), 0, NA))
+
+# Iterate lvl down the tree
+nmissing <- sum(is.na(df_reactome_hierarchy$level))
+lvl <- 0
+while (nmissing > 0) {
+  
+  df_reactome_lvl <- df_reactome_hierarchy %>% 
+    filter(level == lvl)
+  
+  # Iterate over nodes at given level
+  for (i in 1:nrow(df_reactome_lvl)){
+    
+    node <- df_reactome_lvl[[i, "Name"]]
+    
+    df_reactome_hierarchy <- df_reactome_hierarchy %>% 
+      mutate(level = ifelse(is.na(Parent), 0, 
+                            ifelse(Parent == node, lvl+1, level)))
+    
+  }
+  
+  nmissing <- sum(is.na(df_reactome_hierarchy$level))
+  lvl <- lvl + 1
+  
+}
+
+# Clean up names
+df_reactome_hierarchy <- df_reactome_hierarchy %>% 
+  mutate(Name = str_replace_all(Name, "  ", " "),
+         Name = str_replace_all(Name, "/", " "))
+```
+
+```{r import-reactome-modules}
+# Bader Reactome gene sets
+module_file <- file.path(PROJECTPATH,  "data/enrichment/Human_Reactome_June_01_2025_symbol.gmt")
+
+# Import Bader sets
+df_modules <- get_module_sizes(modules = module_file)
+
+# Clean up IDs
+df_modules <- df_modules %>% 
+  rename(IDBader = ID) %>% 
+  mutate(ID = IDBader %>% 
+           str_split_i("%", i = -1) %>% 
+           str_remove("R-HSA-") %>% 
+           str_remove("\\.[0-9]+"),
+         ID = paste0("R-HSA-", ID)) %>% 
+  mutate(Title = str_replace_all(Title, "  ", " "))
+
+# Include hierarchy information
+df_reactome <- inner_join(df_reactome_hierarchy,
+                          df_modules,
+                          by = "ID")
+
+# Some pathways have multiple parents. Clean those
+ids_multiple <- df_reactome |> 
+  group_by(ID) |> 
+  count() |> 
+  filter(n > 1) |> 
+  pull(ID)
+
+df_reactome_unique <- df_reactome |> 
+  filter(!(ID %in% ids_multiple))
+
+df_reactome_multiple <- df_reactome |> 
+  filter(ID %in% ids_multiple)
+
+df_reactome_multiple <- df_reactome_multiple |> 
+  filter(!(Root %in% c("Cell Cycle", "Signal Transduction",
+                       "Metabolism of proteins", "Sensory Perception")))
+
+df_reactome <- bind_rows(df_reactome_unique, df_reactome_multiple)
+
+# Pathways to keep
+pathway_ids_keep <- df_reactome %>% 
+  filter(Root != "Disease") |> 
+  filter(B > 10) %>% 
+  pull(IDBader)
+```
+
+```{r import-mouse-cluster-labs}
+file <- file.path(PROJECTPATH, "figures/v3/resources", "MICe_cluster_labels_colours.xlsx")
+df_mouse_cluster_labels <- readxl::read_excel(file)
+```
+
+```{r import-enrichment}
+enrichment_dir <- file.path(PROJECTPATH, "data/mouse/derivatives/v3/107/enrichment_full_background/StringDB_12.0_Bader_2025/950")
+
+# Import enrichment data
+enrichment_file <- "cluster_pathway_enrichment.csv"
+enrichment_file <- file.path(enrichment_dir, enrichment_file)
+df_enrichment <- read_csv(enrichment_file, show_col_types = FALSE)
+
+# Get cluster ID levels
+cluster_lvls <- df_enrichment |> 
+  select(nk, k, cluster_id) |> 
+  distinct() |> 
+  arrange(nk, k) |>
+  pull(cluster_id)
+
+# Convert cluster IDs to factor
+df_enrichment <- df_enrichment |> 
+  mutate(cluster_id = factor(cluster_id, levels = cluster_lvls))
+
+# Build matrix of enrichment values
+mat_E_all <- df_enrichment |> 
+  select(ID, cluster_id, E) |> 
+  pivot_wider(id_cols = "ID", names_from = "cluster_id", values_from = "E") |> 
+  arrange(ID) |> 
+  column_to_rownames("ID") |> 
+  as.matrix()
+
+# Build matrix of enrichment values
+mat_p_hypergeom_all <- df_enrichment |> 
+  select(ID, cluster_id, P.Value) |> 
+  pivot_wider(id_cols = "ID", names_from = "cluster_id", values_from = "P.Value") |> 
+  arrange(ID) |> 
+  column_to_rownames("ID") |> 
+  as.matrix()
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_E_all) %in% pathway_ids_keep
+mat_E <- mat_E_all[idx_pathways,]
+mat_p_hypergeom <- mat_p_hypergeom_all[idx_pathways,]
+```
+
+```{r compute-enrichment-permutation-pvals}
+# Get permutation files
+permutations_dir <- file.path(enrichment_dir, "permutations")
+df_permutation_files <- tibble(file = list.files(permutations_dir)) |> 
+  mutate(seed_start = file |> 
+           str_remove("cluster_pathway_enrichment_permutations_") |> 
+           str_remove("_[0-9]+.rds") |> 
+           as.integer(),
+         seed_end = file |> 
+           str_remove("cluster_pathway_enrichment_permutations_[0-9]+_") |> 
+           str_remove(".rds") |> 
+           as.integer()) |> 
+  mutate(file = file.path(permutations_dir, file)) |> 
+  mutate(B = seed_end - seed_start + 1) |> 
+  arrange(seed_start)
+
+# Get the number of permutations
+B <- df_permutation_files |> pull(B) |> sum()
+
+# Compute empirical p-values based on permutation samples
+mat_p_permutations_all <- compute_batched_pvalues(x = mat_E_all, 
+                                                  batch_files = df_permutation_files$file)
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_p_permutations_all) %in% pathway_ids_keep
+mat_p_permutations <- mat_p_permutations_all[idx_pathways,]
+```
+
+```{r define-human-matches}
+# Mouse clusters with human matches (these are "new" cluster labels)
+clusters_human_match <- c("2-1", "3-1", "4-1", "5-1", "6-1", "7-1", "8-1", 
+                          "7-5", "8-5", "9-5", "10-5", 
+                          "5-2", "6-3", "7-4", "8-4", "9-4", "10-4",
+                          "2-2", "3-3", "4-4", "5-5", "6-6", "7-7", "8-8", "10-10")
+
+df_clusters_human_match <- tibble(cluster_id_new = cluster_lvls) |> 
+  mutate(match = cluster_id_new %in% clusters_human_match,
+         label = ifelse(match, "*", "")) |> 
+   separate(col = "cluster_id_new", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+   mutate(nk = as.integer(nk), k = as.integer(k))
+```
+
+# Comparison between hypergeometric and permutation significance
+
+```{r build-enrichment-permutation-stats}
+# Put together p-values and q-values for permutation-based stats
+
+# Smallest possible p-value
+pvals_permute_min <- 1/(B + 1)
+
+df_permutation_pvals <- mat_p_permutations |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "p.value") 
+
+# Correct permutation p-values for MC
+mat_q_permutations <- apply(mat_p_permutations, MARGIN = 2, FUN = p.adjust, method = "BH")
+
+# Convert permutations q-value data to long data frame
+df_permutation_qvals <- mat_q_permutations |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "q.value") 
+
+# Join p-values and q-values
+df_permutation_stats <- inner_join(df_permutation_pvals, 
+                                   df_permutation_qvals, 
+                                   by = c("ID", "cluster_id"))
+```
+
+```{r build-enrichment-hypergeom-stats}
+# Put together p-values and q-values for hypergeometric stats
+
+# Convert hypergeometric q-value data to long data frame
+df_hypergeometric_pvals <- mat_p_hypergeom |>
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "p.value")  
+
+# Get hypergeometric q-values across full range
+df_hypergeometric_qvals_full <- df_enrichment |>
+  filter(ID %in% pathway_ids_keep) |> 
+  select(ID, cluster_id, q.value.full = adj.P.Val)
+
+# Compute hypergeometric q-values based on clamped p-values
+df_hypergeometric_qvals <- df_enrichment |>
+  filter(ID %in% pathway_ids_keep) |> 
+  mutate(P.Value = ifelse(P.Value < pvals_permute_min, pvals_permute_min, P.Value)) |>
+  group_by(cluster_id) |>
+  mutate(q.value = p.adjust(P.Value, method = "fdr")) |>
+  ungroup() |>
+  select(ID, cluster_id, q.value)
+
+# Join p-values and q-values
+df_hypergeometric_stats <- df_hypergeometric_pvals |> 
+  inner_join(df_hypergeometric_qvals_full, by = c("ID", "cluster_id")) |> 
+  inner_join(df_hypergeometric_qvals, by = c("ID", "cluster_id"))
+```
+
+```{r combine-permutation-hypergeom}
+# Combine permutation and hypergeometric stats
+df_compare_nulls <- inner_join(
+  df_permutation_stats |> 
+    rename(p.value.permute = p.value,
+           q.value.permute = q.value),
+  df_hypergeometric_stats |> 
+    rename(p.value.hypergeom = p.value,
+           q.value.hypergeom = q.value,
+           q.value.hypergeom.full = q.value.full),
+  by = c("ID", "cluster_id")
+)
+
+df_compare_nulls <- df_compare_nulls |> 
+  filter(!is.na(p.value.permute))
+
+# Calculate clamped versions of the hypergeometric p-values
+df_compare_nulls <- df_compare_nulls |> 
+  mutate(p.value.hypergeom.clamped = ifelse(p.value.hypergeom < pvals_permute_min,
+                                            pvals_permute_min, 
+                                            p.value.hypergeom))
+
+# Add enrichment statistics to p-values
+df_compare_nulls <- df_compare_nulls |> 
+  left_join(df_enrichment |> 
+              select(ID, cluster_id, E),
+            by = c("ID", "cluster_id")) 
+
+cluster_group_colours <- df_mouse_cluster_labels |>
+  pull(colour) |> 
+  unique()
+
+# Join mouse cluster label information
+df_compare_nulls <- df_compare_nulls |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours))
+
+# Extract nk and k from cluster_id
+df_compare_nulls <- df_compare_nulls |> 
+  separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+  mutate(nk = as.integer(nk), k = as.integer(k)) 
+
+# Join with Reactome information
+df_compare_nulls <- df_compare_nulls |> 
+  left_join(df_reactome |> 
+              select(ID = IDBader, Name, Parent, Root, level, B),
+  by = "ID") 
+```
+
+## Plot: Comparison of p-values between permutation and hypergeometric
+
+```{r plot-enrichment-pvals}
+axis_breaks <- c(0, -log10(c(0.05, 0.01, 0.001, 0.0001, 0.00001)))
+axis_breaks <- round(axis_breaks, 2)
+
+# Plot p-value comparison at full range
+plt_null_pvals_full <- ggplot(df_compare_nulls, 
+                              aes(x = -log10(p.value.hypergeom), 
+                                  y = -log10(p.value.permute))) + 
+  geom_point(size = 0.2) + 
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  scale_x_continuous(breaks = seq(0, 100, by = 10)) + 
+  labs(x = "Hypergeometric Test p-value (-log10)",
+       y = "Permutation p-value (-log10)",
+       title = "Parametric p-values full range") + 
+  theme_bw()
+
+# Plot p-value comparison at clamped range
+plt_null_pvals_clamped <- ggplot(df_compare_nulls,
+                                 aes(x = -log10(p.value.hypergeom.clamped),
+                                     y = -log10(p.value.permute))) + 
+  geom_point(size = 0.2) + 
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(xlim = c(0, 4), ylim = c(0, 4)) + 
+  scale_x_continuous(breaks = axis_breaks) + 
+  scale_y_continuous(breaks = axis_breaks) + 
+  labs(x = "Hypergeometric Test p-value (-log10)",
+       y = "Permutation p-value (-log10)",
+       title = "Parametric p-values clamped") + 
+  theme_bw()
+
+# Patchwork for p-value comparison
+plt_null_pvals <- (plt_null_pvals_clamped + plt_null_pvals_full) +
+  plot_layout(widths = c(0.40, 0.60)) +
+  plot_annotation(title = "Null hypothesis comparison for all cluster pathways",
+                  tag_levels = "A")
+
+outfile <- "enrichment_null_comparison_pvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(plt_null_pvals)
+invisible(dev.off())
+```
+
+## Plot: Comparison of q-values between permutation and hypergeometric
+
+```{r plot-enrichment-qvals}
+axis_breaks <- c(0, -log10(c(0.05, 0.01, 0.001, 0.0001, 0.00001)))
+axis_breaks <- round(axis_breaks, 2)
+
+plt_null_qvals_full <- ggplot(df_compare_nulls, 
+                              aes(x = -log10(q.value.hypergeom.full), 
+                                  y = -log10(q.value.permute))) + 
+  geom_point(size = 0.2) + 
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  scale_x_continuous(breaks = seq(0, 100, by = 10)) + 
+  labs(x = "Hypergeometric Test q-value (-log10)",
+       y = "Permutation q-value (-log10)",
+       title = "Parametric q-values full range") + 
+  theme_bw()
+
+plt_null_qvals_clamped <- ggplot(df_compare_nulls, 
+                                 aes(x = -log10(q.value.hypergeom),
+                                     y = -log10(q.value.permute))) + 
+  geom_point(size = 0.2) + 
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(xlim = c(0, 4), ylim = c(0, 4)) + 
+  scale_x_continuous(breaks = axis_breaks) + 
+  scale_y_continuous(breaks = axis_breaks) + 
+  labs(x = "Hypergeometric Test q-value (-log10)",
+       y = "Permutation q-value (-log10)",
+       title = "Parametric q-values clamped") + 
+  theme_bw()
+
+plt_null_qvals <- (plt_null_qvals_clamped + plt_null_qvals_full) +
+  plot_layout(widths = c(0.40, 0.60)) +
+  plot_annotation(title = "Null hypothesis comparison for all cluster pathways",  tag_levels = "A")
+
+outfile <- "enrichment_null_comparison_qvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(plt_null_qvals)
+invisible(dev.off())
+```
+
+## Plot: Comparison of p-values and q-values between permutation and hypergeometric
+
+```{r plot-enrichment-pvals-qvals}
+plt_pvals <- plt_null_pvals_clamped + 
+  labs(title = "Nominal p-values")
+
+plt_qvals <- plt_null_qvals_clamped + 
+  labs(title = "FDR-adjusted p-values")
+
+plt_null_pvals_qvals <- (plt_pvals + plt_qvals) +
+  plot_layout(widths = c(0.50, 0.50)) +
+  plot_annotation(title = "Null hypothesis comparison for all cluster pathways",  
+                  tag_levels = "A")
+
+outfile <- "enrichment_null_comparison_pvals_qvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(plt_null_pvals_qvals)
+invisible(dev.off())
+```
+
+## Plot: Comparison of p-values and q-values with cluster colours
+
+```{r plot-enrichment-pvals-qvals-col}
+# Subset of nk to visualize
+nk_subset <- seq(2, 10, 2)
+
+# Create labels for plot facets
+df_compare_nulls <- df_compare_nulls |> 
+  mutate(nk_label = paste0("nk = ", nk),
+         nk_label = factor(nk_label, levels = paste0("nk = ", nk_subset)))
+
+# Plot parameters
+pt_size <- 0.5
+axis_max <- 4.0
+axis_expand <- 0.3
+
+# Seed for jitter
+set.seed(123)
+
+# Plot p-values
+plt_pvals_groups <- df_compare_nulls |> 
+  filter(nk %in% nk_subset) |> 
+  ggplot(aes(x = -log10(p.value.hypergeom.clamped), 
+             y = -log10(p.value.permute),
+             col = colour)) + 
+  annotate(geom = "rect",
+           x = 0, y = 0,
+           xmax = -log10(0.05), ymax = -log10(0.05),
+           fill = "grey70",
+           alpha = 0.5) +
+  geom_point(size = pt_size,
+             position = position_jitter(width = 0.05, height = 0.05)) +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~nk_label, ncol = 5) + 
+  scale_x_continuous(expand = expansion(add = axis_expand)) + 
+  scale_y_continuous(expand = expansion(add = axis_expand)) + 
+  scale_colour_manual(values = cluster_group_colours, guide = "none") + 
+  coord_equal(xlim = c(0, axis_max), ylim = c(0, axis_max)) + 
+  labs(x = "Hypergeometric p-value (-log10)",
+       y = "Permutation p-value (-log10)",
+       title = "Nominal p-values") +
+  theme_bw()
+
+# Plot q-values
+plt_qvals_groups <- df_compare_nulls |> 
+  filter(nk %in% nk_subset) |> 
+  ggplot(aes(x = -log10(q.value.hypergeom), 
+             y = -log10(q.value.permute),
+             col = colour)) + 
+  annotate(geom = "rect",
+           x = 0, y = 0,
+           xmax = -log10(0.05), ymax = -log10(0.05),
+           fill = "grey70",
+           alpha = 0.5) +
+  geom_point(size = pt_size,
+             position = position_jitter(width = 0.05, height = 0.05)) +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~nk_label, ncol = 5) + 
+  scale_x_continuous(expand = expansion(add = axis_expand)) + 
+  scale_y_continuous(expand = expansion(add = axis_expand)) + 
+  scale_colour_manual(values = cluster_group_colours, guide = "none") + 
+  coord_equal(xlim = c(0, axis_max), ylim = c(0, axis_max)) + 
+  labs(x = "Hypergeometric q-value (-log10)",
+       y = "Permutation q-value (-log10)",
+       title = "FDR-adjusted p-values") +
+  theme_bw()
+
+# Combine plots into a patchwork
+plt <- (plt_pvals_groups / plt_qvals_groups) +
+  plot_annotation(title = "Comparison of hypergeometric vs permutation p-values")
+
+# Export
+outfile <- "enrichment_null_comparison_pvals_qvals_coloured.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(7, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+## Plot: Comparison of null distributions for a specific pathway
+
+```{r}
+# Pathway to visualize
+pathway <- "Protein-protein interactions at synapses"
+
+# Acronym for output filename
+pathway_acronym <- "PPI"
+
+# Fetch pathway ID
+pathway_id <- df_enrichment |> 
+  filter(Title == pathway) |> 
+  pull(ID) |> 
+  unique()
+
+# Filter stats data frame for pathway
+df_plot_pathway <- df_compare_nulls |> 
+  filter(ID == pathway_id)
+
+plt_pathway <- ggplot(df_plot_pathway, 
+       aes(x = -log10(p.value.hypergeom),
+           y = -log10(p.value.permute),
+           label = cluster_id_new,
+           col = colour)) +
+  geom_text() +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_x_continuous(breaks = seq(0, 30, by = 5)) + 
+  scale_y_continuous(breaks = seq(0, 4, by = 1)) + 
+  scale_colour_manual(values = cluster_group_colours, guide = "none") + 
+  labs(x = "Hypergeometric p-value (-log10)",
+       y = "Permutation p-value (-log10)",
+       title = paste0("Null hypothesis comparison: ", pathway)) +
+  theme_bw()
+
+outfile <- paste0("enrichment_null_comparison_", pathway_acronym, "_pvals.pdf")
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(6, "in"),
+    height = unit(6, "in"))
+print(plt_pathway)
+invisible(dev.off())
+```
+
+## 
+
+What are we finding so far? - There are four categories of results: 1. Not significant ever 2. Significant in the parametric test only 3. Significant in the permutation test only 4. Significant in both the permutation and parametric tests
+
+This is for all pathways across all clusters
+
+```{r comparison-qvals-bins}
+# q-value threshold for significance
+q_threshold <- 0.05
+
+df_compare_nulls <- df_compare_nulls |> 
+  separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+  mutate(nk = as.integer(nk), k = as.integer(k))
+
+# Significance bins
+bins <- c("Neither", "Hypergeometric", "Permutation", "Both")
+
+# Sort pathway-cluster pairs into significance bins
+df_compare_nulls <- df_compare_nulls |> 
+  mutate(sig_bin = case_when(
+    q.value.hypergeom >= q_threshold & q.value.permute >= q_threshold ~ "Neither",
+    q.value.hypergeom < q_threshold & q.value.permute >= q_threshold ~ "Hypergeometric",
+    q.value.hypergeom >= q_threshold & q.value.permute < q_threshold ~ "Permutation",
+    q.value.hypergeom < q_threshold & q.value.permute < q_threshold ~ "Both"
+  )) |> 
+  mutate(sig_bin = factor(sig_bin, levels = bins))
+
+# Join with Reactome information
+df_compare_nulls <- df_compare_nulls |> 
+  left_join(df_reactome |> 
+              select(ID = IDBader, Name, Parent, Root, level, B),
+  by = "ID") 
+
+# Join with mouse cluster labels
+df_compare_nulls <- df_compare_nulls |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id")
+```
+
+```{r comparison-qvals-bins-0-1}
+df_compare_qvals_0_1 <- df_compare_nulls |> 
+  filter(level < 2)
+
+ggplot(df_compare_qvals_0_1, aes(x = -log10(q.value.hypergeom), y = -log10(q.value.permute))) + 
+  geom_point(size = 0.2) + 
+  # geom_abline(slope = 1) +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  scale_x_continuous(breaks = axis_breaks) +
+  scale_y_continuous(breaks = axis_breaks) +
+  labs(x = "Hypergeometric Test q-value (-log10)",
+       y = "Permutation q-value (-log10)",
+       title = "Distributions of q-values for level 0-1 pathways") + 
+  theme_bw()
+```
+
+```{r}
+df_bin_grid <- expand_grid(cluster_id = cluster_lvls, 
+                           sig_bin = bins)
+
+df_sig_bins <- df_compare_qvals_0_1 |> 
+  select(cluster_id = cluster_id_new, sig_bin) |> 
+   group_by(cluster_id, sig_bin) |> 
+   count() |> 
+   ungroup() |> 
+   right_join(df_bin_grid, by = c("cluster_id", "sig_bin")) |> 
+   mutate(n = ifelse(is.na(n), 0, n))
+
+df_sig_bins <- df_sig_bins |> 
+   separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+   mutate(nk = as.integer(nk), k = as.integer(k),
+          cluster_id = factor(cluster_id, levels = cluster_lvls),
+          sig_bin = factor(sig_bin, levels = bins))
+
+
+nk_subset <- seq(2, 10, 2)
+nk_labels <- paste0("nk = ", nk_subset)
+
+plt_sig_bins_0_1 <- df_sig_bins |> 
+  filter(nk %in% c(2, 4, 6, 8, 10)) |> 
+  mutate(label = ifelse(cluster_id %in% clusters_human_match, "*", "")) |> 
+  mutate(nk_label = paste0("nk = ", nk),
+         nk_label = factor(nk_label, levels = nk_labels)) |> 
+  ggplot(aes(x = factor(k), y = n, fill = sig_bin, alpha = sig_bin)) + 
+  geom_col(position = "dodge") +
+  geom_text(mapping = aes(label = label, y = -5)) + 
+  facet_wrap(~nk_label, scales = "free_x", space = "free_x") +
+  scale_alpha_manual(values = c(0.3, 1, 1, 1), guide = "none") + 
+  labs(x = "Cluster (k)",
+       y = "Number of pathways",
+       fill = NULL,
+       title = "Number of significant level 0-1 pathways (q < 0.05)") + 
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+
+outfile <- "enrichment_significant_bins_lvls_0_1.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(plt_sig_bins_0_1)
+invisible(dev.off())
+```
+
+```{r}
+df_sig_bins <- df_compare_nulls |> 
+  select(cluster_id = cluster_id_new, sig_bin) |> 
+  group_by(cluster_id, sig_bin) |> 
+  count() |> 
+  ungroup() |> 
+  right_join(df_bin_grid, by = c("cluster_id", "sig_bin")) |> 
+  mutate(n = ifelse(is.na(n), 0, n))
+
+df_sig_bins <- df_sig_bins |> 
+   separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+   mutate(nk = as.integer(nk), k = as.integer(k),
+          cluster_id = factor(cluster_id, levels = cluster_lvls),
+          sig_bin = factor(sig_bin, levels = bins))
+
+nk_subset <- seq(2, 10, 2)
+nk_labels <- paste0("nk = ", nk_subset)
+
+plt_sig_bins <- df_sig_bins |> 
+  mutate(label = ifelse(cluster_id %in% clusters_human_match, "*", "")) |> 
+  filter(nk %in% c(2, 4, 6, 8, 10)) |> 
+  mutate(nk_label = paste0("nk = ", nk),
+         nk_label = factor(nk_label, levels = nk_labels)) |> 
+  ggplot(aes(x = factor(k), y = n, fill = sig_bin, alpha = sig_bin)) + 
+  geom_col(position = "dodge") +
+  geom_text(mapping = aes(label = label, y = -50)) + 
+  facet_wrap(~nk_label, scales = "free_x", space = "free_x") +
+  scale_alpha_manual(values = c(0.3, 1, 1, 1), guide = "none") + 
+  labs(x = "Cluster (k)",
+       y = "Number of pathways",
+       fill = NULL,
+       title = "Number of significant pathways (q < 0.05)") + 
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+outfile <- "enrichment_significant_bins.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(plt_sig_bins)
+invisible(dev.off())
+```
+
+## Permutations with equal-sized clusters
+
+```{r}
+# Get permutation files
+permutations_eq_dir <- file.path(enrichment_dir, "permutations_equal_clusters")
+df_permutation_eq_files <- tibble(file = list.files(permutations_eq_dir)) |> 
+  mutate(seed_start = file |> 
+           str_remove("cluster_pathway_enrichment_permutations_") |> 
+           str_remove("_[0-9]+.rds") |> 
+           as.integer(),
+         seed_end = file |> 
+           str_remove("cluster_pathway_enrichment_permutations_[0-9]+_") |> 
+           str_remove(".rds") |> 
+           as.integer()) |> 
+  mutate(file = file.path(permutations_eq_dir, file)) |> 
+  mutate(B = seed_end - seed_start + 1) |> 
+  arrange(seed_start)
+
+# Get the number of permutations
+B_eq <- df_permutation_eq_files |> pull(B) |> sum()
+
+# Compute empirical p-values based on permutation samples
+mat_p_permutations_eq <- compute_batched_pvalues(x = mat_E_all, 
+                                                 batch_files = df_permutation_eq_files$file)
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_p_permutations_eq) %in% pathway_ids_keep
+mat_p_permutations_eq <- mat_p_permutations_eq[idx_pathways,]
+
+
+# Compute empirical p-values based on permutation samples
+mat_p_permutations_native <- compute_batched_pvalues(x = mat_E_all, 
+                                                     batch_files = df_permutation_files$file[1])
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_p_permutations_native) %in% pathway_ids_keep
+mat_p_permutations_native <- mat_p_permutations_native[idx_pathways,]
+```
+
+```{r}
+df_permutations_eq <- mat_p_permutations_eq |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, 
+               names_to = "cluster_id",
+               values_to = "p.value.eq")
+
+df_permutations_native <- mat_p_permutations_native |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, 
+               names_to = "cluster_id", 
+               values_to = "p.value.native")
+
+df_permutations_compare <- inner_join(df_permutations_native,
+                                      df_permutations_eq,
+                                      by = c("ID", "cluster_id")) |> 
+  separate(col = "cluster_id", into = c("nk", "k"), 
+           sep = "-", remove = FALSE) |> 
+  mutate(nk = as.integer(nk), k = as.integer(k)) |> 
+  filter(!is.na(p.value.native))
+
+df_permutations_compare <- df_permutations_compare |> 
+  group_by(cluster_id) |> 
+  mutate(q.value.native = p.adjust(p.value.native, method = "fdr"),
+         q.value.eq = p.adjust(p.value.eq, method = "fdr")) |> 
+  ungroup()
+
+df_permutations_compare <- df_permutations_compare |> 
+  mutate(q.value.native.all = p.adjust(p.value.native, method = "fdr"),
+         q.value.eq.all = p.adjust(p.value.eq, method = "fdr"))  
+
+df_permutations_compare <- df_permutations_compare |> 
+  mutate(p_significant = p.value.native < 0.05 | p.value.eq < 0.05,
+         q_significant = q.value.native < 0.05 | q.value.eq < 0.05,
+         q_significant_all = q.value.native.all < 0.05 | q.value.eq.all < 0.05) 
+
+df_permutations_compare <- df_permutations_compare |> 
+  mutate(nk_label = paste0("nk = ", nk),
+         nk_label = factor(nk_label, levels = paste0("nk = ", nk_subset)))
+
+cluster_group_colours <- df_mouse_cluster_labels |>
+  pull(colour) |> 
+  unique()
+
+df_permutations_compare <- df_permutations_compare |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours))
+```
+
+```{r}
+nk_subset <- seq(2, 10, 2)
+
+pt_size <- 0.5
+axis_max <- 3.0
+axis_expand <- 0.3
+
+set.seed(123)
+
+plt_pvals_compare <- df_permutations_compare |> 
+  filter(nk %in% nk_subset) |> 
+  ggplot(aes(x = -log10(p.value.native), 
+             y = -log10(p.value.eq),
+             col = colour)) + 
+             # col = p_significant)) +
+  annotate(geom = "rect", 
+           x = 0, y = 0,
+           xmax = -log10(0.05), ymax = -log10(0.05),
+           fill = "grey70",
+           alpha = 0.5) + 
+  geom_point(size = pt_size,
+             position = position_jitter(width = 0.05, height = 0.05)) +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  geom_abline(slope = 1, col = "blue", alpha = 0.25) + 
+  facet_wrap(~nk_label, ncol = 5) + 
+  scale_x_continuous(expand = expansion(add = axis_expand)) + 
+  scale_y_continuous(expand = expansion(add = axis_expand)) + 
+  scale_colour_manual(values = cluster_group_colours, guide = "none") + 
+  coord_equal(xlim = c(0, axis_max), ylim = c(0, axis_max)) + 
+  labs(x = "p-value with native cluster sizes (-log10)",
+       y = "p-value with equal cluster sizes (-log10)",
+       title = "Nominal p-values") +
+  theme_bw()
+
+plt_qvals_compare <- df_permutations_compare |> 
+  filter(nk %in% nk_subset) |> 
+  ggplot(aes(x = -log10(q.value.native),
+             y = -log10(q.value.eq),
+             col = colour)) + 
+             # col = q_significant)) +
+    annotate(geom = "rect", 
+           x = 0, y = 0,
+           xmax = -log10(0.05), ymax = -log10(0.05),
+           fill = "grey70",
+           alpha = 0.5) + 
+  geom_point(size = pt_size,
+             position = position_jitter(width = 0.05, height = 0.05)) +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  geom_abline(slope = 1, col = "blue", alpha = 0.25) + 
+  facet_wrap(~nk_label, ncol = 5) + 
+  scale_x_continuous(expand = expansion(add = axis_expand)) + 
+  scale_y_continuous(expand = expansion(add = axis_expand)) + 
+  scale_colour_manual(values = cluster_group_colours, guide = "none") + 
+  coord_equal(xlim = c(0, axis_max), ylim = c(0, axis_max)) + 
+  labs(x = "q-value with native cluster sizes (-log10)",
+       y = "q-value with equal cluster sizes (-log10)",
+       title = "FDR-corrected p-values") +
+  theme_bw()
+
+# plt_qvals_all_compare <- df_permutations_compare |> 
+#   filter(nk %in% nk_subset) |> 
+#   ggplot(aes(x = -log10(q.value.native.all),
+#              y = -log10(q.value.eq.all),
+#              col = colour)) + 
+#     annotate(geom = "rect", 
+#            x = 0, y = 0,
+#            xmax = -log10(0.05), ymax = -log10(0.05),
+#            fill = "grey70",
+#            alpha = 0.5) + 
+#   geom_point(size = pt_size,
+#              position = position_jitter(width = 0.05, height = 0.05)) +
+#   geom_vline(xintercept = -log10(0.05), col = "red") + 
+#   geom_hline(yintercept = -log10(0.05), col = "red") + 
+#   geom_abline(slope = 1, col = "blue", alpha = 0.25) + 
+#   facet_wrap(~nk_label, ncol = 5) + 
+#   scale_x_continuous(expand = expansion(add = axis_expand)) + 
+#   scale_y_continuous(expand = expansion(add = axis_expand)) + 
+#   scale_colour_manual(values = cluster_group_colours, guide = "none") + 
+#   coord_equal(xlim = c(0, axis_max), ylim = c(0, axis_max)) + 
+#   labs(x = "q-value with native cluster sizes (-log10)",
+#        y = "q-value with equal cluster sizes (-log10)",
+#        title = "FDR-corrected p-values") +
+#   theme_bw()
+
+plt <- (plt_pvals_compare / plt_qvals_compare) +
+  plot_annotation(title = "Comparison of enrichment resampled p-values using native vs. equal cluster sizes")
+
+outfile <- "enrichment_pval_comparison_native_vs_equal_clusters.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(7, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+## Dev
+
+```{r import-permutations}
+batch_file <- df_permutation_files$file[1]
+
+# Import permutations enrichment values
+samples_batch <- simplify2array(
+  map(.x = readRDS(file = batch_file), 
+      .f = function(x){x$result$enrichment})
+)
+gc()
+
+B <- dim(samples_batch)[3]
+```
+
+```{r}
+dimnames(samples_batch) <- list(ID = rownames(samples_batch),
+                                cluster_id = colnames(samples_batch),      # e.g. "K-k"
+                                permutation = seq_len(dim(samples_batch)[3]))
+df_enrichment_samples <- samples_batch |> 
+  as.data.frame.table(responseName = "E", stringsAsFactors = FALSE) |> 
+  as_tibble() |> 
+  mutate(permutation = as.integer(permutation))
+
+pathways_all_null <- df_enrichment_samples |> 
+  group_by(ID) |> 
+  summarise(E_sum = sum(E)) |> 
+  ungroup() |> 
+  filter(E_sum == 0) |> 
+  pull(ID)
+
+df_enrichment_samples <- df_enrichment_samples |> 
+  filter(!(ID %in% pathways_all_null)) |> 
+  filter(!is.na(E))
+invisible(gc())
+```
+
+```{r}
+cluster_id_select <- "7-4"
+
+set.seed(123)
+pathway_id_select <- df_enrichment_samples |> 
+  pull(ID) |> 
+  unique() |> 
+  sample(size = 1)
+
+df_enrichment_samples_r_nk_k <- df_enrichment_samples |> 
+  filter(ID == pathway_id_select, 
+         cluster_id == cluster_id_select)
+
+ggplot(df_enrichment_samples_r_nk_k, aes(x = E)) + 
+  geom_histogram()
+```
+
+```{r}
+df_E_null <- df_enrichment_samples |> 
+  mutate(E_is_null = E == 0) |> 
+  group_by(cluster_id, ID) |> 
+  summarise(num_E_null = sum(E_is_null)) |> 
+  ungroup() |> 
+  mutate(prob_E_null = num_E_null/B) |> 
+  separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE)
+
+df_E_null |> 
+  filter(nk == 7, k == 4) |> 
+  ggplot(aes(x = prob_E_null)) + 
+  geom_histogram() +
+  scale_x_continuous(breaks = seq(0, 1, by = 0.2)) + 
+  theme_bw()
+```
+
+# Are pathways more focused?
+
+```{r}
+#' Compute the difference between maximum and median
+#'
+#' @param x (numeric vector) Vector of values
+#' @param na.rm (logical scalar) 
+#'
+#' @returns (numeric scalar) 
+max_med_diff <- function(x, na.rm = FALSE) {
+  
+  x_max <- max(x, na.rm = na.rm)
+  x_med <- median(x, na.rm = na.rm)
+  return(x_max - x_med)
+}
+
+
+compute_max_med_diff <- function(x, nk, clusters_drop = NULL) {
+  
+  if (!is.null(clusters_drop)) {
+  idx_drop <- colnames(x) %in% clusters_drop
+  } else {
+    idx_drop <- logical(ncol(x))
+  }
+  idx_nk <- str_detect(colnames(x), paste0(nk, "-"))
+  idx_clusters <- which(idx_nk & !idx_drop)
+  x_nk <- x[,idx_clusters]
+ 
+  max_med <- suppressWarnings(
+    apply(x_nk, MARGIN = 1, FUN = max_med_diff, na.rm = TRUE) 
+  )
+
+  return(max_med)  
+}
+
+
+compute_max_med_pvalues <- function(x, batch_files, nk_range, clusters_drop = NULL, workers = NULL) {
+  
+  # If no workers provided, match nk_range
+  if (is.null(workers)) {
+    workers <- length(nk_range)
+  }
+  
+  # Initialize cluster
+  cl <- parallel::makeCluster(workers)
+  on.exit({
+    parallel::stopCluster(cl)
+    foreach::registerDoSEQ()
+  }, add = TRUE)
+  
+  doParallel::registerDoParallel(cl)
+  
+  # Compute batched p-values
+  results <- foreach(
+    nk = nk_range,
+    .packages = c("tidyverse"),
+    .export = c("compute_batched_pvalues",
+                "compute_max_med_diff", 
+                "max_med_diff", 
+                "compute_empirical_pvalues")
+  ) %dopar% {
+    compute_batched_pvalues(x = x, 
+                             batch_files = batch_files,
+                             transform = compute_max_med_diff,
+                             nk = nk,
+                            clusters_drop = clusters_drop)
+  }
+  
+  results <- simplify2array(results)
+  colnames(results) <- paste0("nk", nk_range)
+  
+  return(results)
+  
+}
+```
+
+```{r}
+# Compute max-med statistic for nk = 4 to 10
+nk_range <- 4:10
+mat_max_med <- matrix(data = 0, nrow = nrow(mat_E_all), ncol = length(nk_range))
+for (j in 1:ncol(mat_max_med)) {
+  mat_max_med[,j] <- compute_max_med_diff(x = mat_E_all, nk = nk_range[j])
+}
+
+rownames(mat_max_med) <- rownames(mat_E_all)
+colnames(mat_max_med) <- paste0("nk", nk_range)
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_max_med) %in% pathway_ids_keep
+mat_max_med <- mat_max_med[idx_pathways,]
+
+# Filter for complete cases
+idx_complete <- complete.cases(mat_max_med)
+mat_max_med <- mat_max_med[idx_complete,]
+
+# Create stats data frame
+df_max_med_stats <- mat_max_med |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "nk_name", values_to = "max_med_stat") |> 
+  mutate(nk = as.numeric(str_remove(nk_name, "nk"))) |> 
+  select(-nk_name)
+```
+
+```{r}
+# Compute empirical p-values for max-median difference
+# 49 seconds for 1000 permutations
+ti <- Sys.time()
+mat_max_med_pvals <- compute_max_med_pvalues(x = mat_E_all, 
+                                             batch_files = df_permutation_files$file[1],
+                                             nk_range = 4:10)
+tf <- Sys.time()
+print(tf-ti)
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_max_med_pvals) %in% pathway_ids_keep
+mat_max_med_pvals <- mat_max_med_pvals[idx_pathways,]
+
+# Filter for complete cases
+idx_complete <- complete.cases(mat_max_med_pvals)
+mat_max_med_pvals <- mat_max_med_pvals[idx_complete,]
+```
+
+```{r}
+df_max_med_pvals <- mat_max_med_pvals |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "nk_name", values_to = "p.value") |> 
+  mutate(nk = as.numeric(str_remove(nk_name, "nk"))) |> 
+  select(-nk_name)
+
+df_max_med_pvals <- df_max_med_pvals |> 
+  group_by(nk) |> 
+  mutate(q.value = p.adjust(p.value, method = "fdr")) |> 
+  ungroup()
+
+df_max_med_stats <- df_max_med_stats |> 
+  left_join(df_max_med_pvals, 
+            by = c("ID", "nk"))
+
+# Join with Reactome information
+df_max_med_stats <- df_max_med_stats |> 
+  left_join(df_reactome |> 
+              select(ID = IDBader, Name, Parent, Root, level, B),
+  by = "ID") 
+```
+
+```{r}
+plt_max_med_pvals <- ggplot(df_max_med_stats, aes(x = nk, y = -log10(p.value), group = ID)) + 
+  geom_line(col = "grey50", linewidth = 0.05) + 
+  geom_point() + 
+  geom_hline(yintercept = -log10(0.05), col = "red", linetype = "dashed") + 
+  scale_x_continuous(breaks = seq(1, 20, by = 1)) + 
+  scale_y_continuous(breaks = seq(0, 10, by = 1)) + 
+  # coord_cartesian(ylim = c(0, 3)) + 
+  labs(x = "Cluster solution (nk)",
+       y = "-log10(p)",
+       title = "Max(E) - Median(E) p-values for all pathways") + 
+  theme_bw()
+
+outfile <- "enrichment_max_med_pvalues.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(plt_max_med_pvals)
+invisible(dev.off())
+
+plt_max_med_pvals
+```
+
+```{r}
+df_max_med_stats |> 
+  mutate(p_significant = p.value < 0.05) |> 
+  group_by(nk) |> 
+  summarise(n_significant = sum(p_significant))
+```
+
+```{r}
+plt_max_med_qvals <- ggplot(df_max_med_stats, aes(x = nk, y = -log10(q.value), group = ID)) + 
+  geom_line(col = "grey50", linewidth = 0.05) + 
+  geom_point() + 
+  geom_hline(yintercept = -log10(0.05), col = "red", linetype = "dashed") + 
+  scale_x_continuous(breaks = seq(1, 20, by = 1)) + 
+  scale_y_continuous(breaks = seq(0, 10, by = 1)) + 
+  coord_cartesian(ylim = c(0, 3)) + 
+  labs(x = "Cluster solution (nk)",
+       y = "-log10(p)",
+       title = "Max(E) - Median(E) q-values for all pathways") + 
+  theme_bw()
+
+outfile <- "enrichment_max_med_qvalues.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(plt_max_med_qvals)
+invisible(dev.off())
+
+plt_max_med_qvals
+
+```
+
+```{r}
+df_pathway_subset <- read_csv("../../figures/v3/resources/pathways_subset.csv")
+
+df_max_med_stats |> 
+  semi_join(df_pathway_subset, by = c("Name" = "pathway")) |> 
+  filter(q.value < 0.05)
+```
+
+```{r}
+df_max_med_stats |> 
+  semi_join(df_pathway_subset, by = c("Name" = "pathway")) |> 
+  filter(p.value < 0.05)
+```
+
+```{r}
+df_max_med_significant <- df_max_med_stats |> 
+  filter(q.value < 0.05)
+
+df_max_med_significant |> 
+  filter(nk == 10)
+```
+
+```{r}
+df_compare_nulls |> 
+  select(ID, cluster_id, nk, k, E, cluster_id_new, colour) |> 
+  semi_join(df_max_med_significant, by = c("ID", "nk")) |> 
+  group_by(ID, nk) |> 
+  filter(E == max(E))
+  
+```
+
+## Analysis without Andr
+
+```{r}
+nk_range <- 4:10
+mat_max_med_no_andr <- matrix(data = 0, nrow = nrow(mat_E_all), ncol = length(nk_range))
+for (j in 1:ncol(mat_max_med)) {
+  mat_max_med_no_andr[,j] <- compute_max_med_diff(x = mat_E_all,
+                                                  nk = nk_range[j],
+                                                  clusters_drop = cluster_ids_andr)
+}
+rownames(mat_max_med_no_andr) <- rownames(mat_E_all_no_andr)
+colnames(mat_max_med_no_andr) <- paste0("nk", nk_range)
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_max_med_no_andr) %in% pathway_ids_keep
+mat_max_med_no_andr <- mat_max_med_no_andr[idx_pathways,]
+
+# Filter for complete cases
+idx_complete <- complete.cases(mat_max_med_no_andr)
+mat_max_med_no_andr <- mat_max_med_no_andr[idx_complete,]
+
+df_max_med_stats_no_andr <- mat_max_med_no_andr |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "nk_name", values_to = "max_med_stat") |> 
+  mutate(nk = as.numeric(str_remove(nk_name, "nk"))) |> 
+  select(-nk_name)
+
+```
+
+```{r}
+# Compute empirical p-values for max-median difference
+# 49 seconds for 1000 permutations
+ti <- Sys.time()
+mat_max_med_pvals_no_andr <- compute_max_med_pvalues(x = mat_E_all, 
+                                                     batch_files = df_permutation_files$file[1],
+                                                     nk_range = 4:10,
+                                                     clusters_drop = cluster_ids_andr)
+tf <- Sys.time()
+print(tf-ti)
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_max_med_pvals_no_andr) %in% pathway_ids_keep
+mat_max_med_pvals_no_andr <- mat_max_med_pvals_no_andr[idx_pathways,]
+
+# Filter for complete cases
+idx_complete <- complete.cases(mat_max_med_pvals_no_andr)
+mat_max_med_pvals_no_andr <- mat_max_med_pvals_no_andr[idx_complete,]
+```
+
+```{r}
+df_max_med_pvals_no_andr <- mat_max_med_pvals_no_andr |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "nk_name", values_to = "p.value") |> 
+  mutate(nk = as.numeric(str_remove(nk_name, "nk"))) |> 
+  select(-nk_name)
+
+df_max_med_pvals_no_andr <- df_max_med_pvals_no_andr |> 
+  group_by(nk) |> 
+  mutate(q.value = p.adjust(p.value, method = "fdr")) |> 
+  ungroup()
+
+df_max_med_stats_no_andr <- df_max_med_stats_no_andr |> 
+  left_join(df_max_med_pvals_no_andr, 
+            by = c("ID", "nk"))
+
+# Join with Reactome information
+df_max_med_stats_no_andr <- df_max_med_stats_no_andr |> 
+  left_join(df_reactome |> 
+              select(ID = IDBader, Name, Parent, Root, level, B),
+  by = "ID") 
+```
+
+```{r}
+df_max_med_stats_no_andr |> 
+  semi_join(df_pathway_subset, by = c("Name" = "pathway")) |> 
+  filter(p.value < 0.05) |> 
+  arrange(ID, nk)
+```
+
+```{r}
+ggplot(df_max_med_stats_no_andr, aes(x = nk, y = -log10(p.value), group = ID)) + 
+  geom_line(col = "grey50", linewidth = 0.05) + 
+  geom_point() + 
+  geom_hline(yintercept = -log10(0.05), col = "red", linetype = "dashed") + 
+  scale_x_continuous(breaks = seq(1, 20, by = 1)) + 
+  scale_y_continuous(breaks = seq(0, 10, by = 1)) + 
+  # coord_cartesian(ylim = c(0, 3)) + 
+  labs(x = "Cluster solution (nk)",
+       y = "-log10(p)",
+       title = "Max(E) - Median(E) p-values for all pathways") + 
+  theme_bw()
+```
+
+```{r}
+df_max_med_significant_no_andr <- df_max_med_stats_no_andr |> 
+  filter(p.value < 0.05)
+
+tmp <- df_compare_nulls |> 
+  filter(!(cluster_id %in% cluster_ids_andr)) |> 
+  select(ID, cluster_id, nk, k, E, Name, Root, cluster_id_new, colour) |> 
+  semi_join(df_max_med_significant_no_andr, by = c("ID", "nk")) |> 
+  group_by(ID, nk) |> 
+  filter(E == max(E)) |> 
+  ungroup()
+
+tmp |> 
+  group_by(nk, colour) |> 
+  count()
+```
+
+```{r}
+tmp |> 
+  filter(colour == "seagreen2") |> 
+  arrange(nk)
+```
+
+```{r}
+df_compare_nulls |> 
+  filter(nk == 5, Name == "Ion channel transport")
+```
+
+```{r}
+df_max_med_stats_no_andr |> 
+  filter(nk == 5, Name == "Ion channel transport")
+```
+
+```{r}
+df_max_med_stats_andr_compare <- df_max_med_stats |> 
+  select(ID, nk, max_med_stat, p.value, q.value, Name) |> 
+  left_join(df_max_med_stats_no_andr |> 
+              select(ID, nk,
+                     max_med_stat_no_andr = max_med_stat,
+                     p.value_no_andr = p.value,
+                     q.value_no_andr = q.value),
+            by = c("ID", "nk"))
+
+df_max_med_stats_andr_compare <- df_max_med_stats_andr_compare |> 
+  mutate(p_significant = p.value_no_andr < 0.05,
+         q_significant = q.value_no_andr < 0.05)
+
+
+ggplot(df_max_med_stats_andr_compare, 
+       aes(x = max_med_stat, y = max_med_stat_no_andr, col = q_significant)) + 
+  geom_point()
+```
+
+```{r}
+df_max_med_stats |>  
+  filter(q.value < 0.05)
+```
+
+## Permutations with equal-sized clusters
+
+```{r}
+# Compute empirical p-values for max-median difference
+# 49 seconds for 1000 permutations
+ti <- Sys.time()
+mat_max_med_pvals_eq <- compute_max_med_pvalues(x = mat_E_all, 
+                                                batch_files = df_permutation_eq_files$file[1],
+                                                nk_range = 4:10)
+tf <- Sys.time()
+print(tf-ti)
+
+# Filter for pathway subset
+idx_pathways <- rownames(mat_max_med_pvals_eq) %in% pathway_ids_keep
+mat_max_med_pvals_eq <- mat_max_med_pvals_eq[idx_pathways,]
+
+# Filter for complete cases
+idx_complete <- complete.cases(mat_max_med_pvals_eq)
+mat_max_med_pvals_eq <- mat_max_med_pvals_eq[idx_complete,]
+```
+
+```{r}
+df_max_med_pvals_eq <- mat_max_med_pvals_eq |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "nk_name", values_to = "p.value") |> 
+  mutate(nk = as.numeric(str_remove(nk_name, "nk"))) |> 
+  select(-nk_name)
+
+df_max_med_pvals_eq <- df_max_med_pvals_eq |> 
+  group_by(nk) |> 
+  mutate(q.value = p.adjust(p.value, method = "fdr")) |> 
+  ungroup()
+```
+
+```{r}
+df_max_med_pvals <- mat_max_med_pvals |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "nk_name", values_to = "p.value") |> 
+  mutate(nk = as.numeric(str_remove(nk_name, "nk"))) |> 
+  select(-nk_name)
+
+df_max_med_pvals <- df_max_med_pvals |> 
+  group_by(nk) |> 
+  mutate(q.value = p.adjust(p.value, method = "fdr")) |> 
+  ungroup()
+
+```
+
+```{r}
+df_max_med_compare <- inner_join(
+  df_max_med_pvals |> 
+    rename(p.value.native = p.value,
+           q.value.native = q.value),
+  df_max_med_pvals_eq |> 
+    rename(p.value.eq = p.value,
+           q.value.eq = q.value),
+  by = c("ID", "nk")
+) 
+
+df_max_med_compare <- df_max_med_compare |> 
+  mutate(p_significant = p.value.native < 0.05 | p.value.eq < 0.05,
+         q_significant = q.value.native < 0.05 | q.value.eq < 0.05) 
+
+df_max_med_compare <- df_max_med_compare |> 
+  mutate(nk_label = paste0("nk = ", nk),
+         nk_label = factor(nk_label, levels = paste0("nk = ", nk_subset)))
+```
+
+```{r}
+set.seed(123)
+df_enrichment_max <- df_enrichment |> 
+  select(ID, cluster_id, nk,  E) |> 
+  filter(ID %in% pathway_ids_keep) |> 
+  filter(nk > 3) |> 
+  group_by(ID, nk) |> 
+  filter(E == max(E)) |> 
+  ungroup() |> 
+  group_by(ID, nk) |> 
+  sample_n(size = 1) |> 
+  ungroup()
+
+df_enrichment_max <- df_enrichment_max |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours))
+
+df_max_med_compare <- df_max_med_compare |>
+  left_join(df_enrichment_max, by = c("ID", "nk"))
+```
+
+```{r}
+nk_subset <- seq(2, 10, 2)
+
+pt_size <- 0.5
+axis_max <- 3.0
+axis_expand <- 0.3
+
+set.seed(123)
+
+plt_max_med_pvals_compare <- df_max_med_compare |> 
+  filter(nk %in% nk_subset) |> 
+  ggplot(aes(x = -log10(p.value.native), 
+             y = -log10(p.value.eq),
+             col = colour)) + 
+             # col = p_significant)) +
+    annotate(geom = "rect", 
+           x = 0, y = 0,
+           xmax = -log10(0.05), ymax = -log10(0.05),
+           fill = "grey70",
+           alpha = 0.5) + 
+  geom_point(size = pt_size,
+             position = position_jitter(width = 0.05, height = 0.05)) +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  geom_abline(slope = 1, col = "blue", alpha = 0.25) + 
+  facet_wrap(~nk_label, ncol = 5) + 
+  scale_x_continuous(expand = expansion(add = axis_expand)) + 
+  scale_y_continuous(expand = expansion(add = axis_expand)) + 
+  scale_colour_manual(values = cluster_group_colours, guide = "none") +
+  coord_equal(xlim = c(0, axis_max), ylim = c(0, axis_max)) + 
+  labs(x = "p-value with native cluster sizes (-log10)",
+       y = "p-value with equal cluster sizes (-log10)",
+       title = "Nominal p-values") +
+  theme_bw()
+
+plt_max_med_qvals_compare <- df_max_med_compare |> 
+  filter(nk %in% nk_subset) |> 
+  ggplot(aes(x = -log10(q.value.native),
+             y = -log10(q.value.eq),
+             col = colour)) + 
+             # col = q_significant)) +
+      annotate(geom = "rect", 
+           x = 0, y = 0,
+           xmax = -log10(0.05), ymax = -log10(0.05),
+           fill = "grey70",
+           alpha = 0.5) + 
+  geom_point(size = pt_size,
+             position = position_jitter(width = 0.05, height = 0.05)) +
+  geom_vline(xintercept = -log10(0.05), col = "red") + 
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  geom_abline(slope = 1, col = "blue", alpha = 0.25) + 
+  facet_wrap(~nk_label, ncol = 5) + 
+    scale_x_continuous(expand = expansion(add = axis_expand)) + 
+  scale_y_continuous(expand = expansion(add = axis_expand)) + 
+  scale_colour_manual(values = cluster_group_colours, guide = "none") +
+  coord_equal(xlim = c(0, axis_max), ylim = c(0, axis_max)) + 
+  labs(x = "q-value with native cluster sizes (-log10)",
+       y = "q-value with equal cluster sizes (-log10)",
+       title = "FDR-corrected p-values") +
+  theme_bw()
+
+plt <- (plt_max_med_pvals_compare / plt_max_med_qvals_compare) +
+  plot_annotation(title = "Comparison of max-med resampled p-values using native vs. equal cluster sizes")
+
+outfile <- "max_med_pval_comparison_native_vs_equal_clusters.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(7, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+min_pval <- df_max_med_compare |> 
+  pull(p.value.native) |> 
+  min()
+
+df_max_med_compare |> 
+  filter(nk == 4) |> 
+  filter(p.value.native == min_pval, 
+         p.value.eq == min_pval)
+```
+
+# Analysis across clustering scales
+
+```{r import-pathway-subset}
+df_pathway_subset <- read_csv("../../figures/v3/resources/pathways_subset.csv",
+                              show_col_types = FALSE)
+
+df_pathway_subset <- df_pathway_subset |> 
+  left_join(df_reactome |> 
+              select(ID = IDBader, pathway = Name, Root, B), 
+            by = "pathway")
+```
+
+```{r import-clusters}
+# Import cluster labels
+clusters_file <- file.path(PROJECTPATH, "data/mouse/derivatives/v3/107/clusters/resolution_0.2/clusters.csv")
+df_clusters <- read_csv(clusters_file, show_col_types = FALSE)
+
+# Convert clusters to long format
+df_clusters_long <- df_clusters |> 
+  pivot_longer(cols = -ID, names_to = "nk_name", values_to = "k") |> 
+  mutate(nk = str_remove(nk_name, "nk"),
+         nk = as.integer(nk),
+         k = as.integer(k)) |> 
+  select(-nk_name) |> 
+  unite(col = "cluster_id", c("nk", "k"), sep = "-", remove = FALSE)
+
+# Join new cluster labels
+df_clusters_long <- df_clusters_long |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id")
+```
+
+```{r functions}
+#' Integrate a curve
+#'
+#' @param y (numeric vector) Function values to integrate
+#' @param x (optional, numeric vector) 
+#'
+#' @returns
+integrate <- function(y, x = NULL) {
+  
+  if(is.null(x)) {
+    delta_x <- rep(1, length(y)-1)
+  } else {
+    delta_x <- diff(x)
+  }
+
+  I <- sum(delta_x * (head(y, -1) + tail(y, -1)) / 2)
+  
+  return(I)
+  
+}
+
+
+#' Fetch initial cluster IDs from a set of new IDs
+#'
+#' @param cluster_ids (character vector) Cluster IDs
+#' @param mapping (tibble) Data frame mapping new and old IDs
+#'
+#' @returns (character vector) Initial cluster IDs
+fetch_initial_cluster_ids <- function(cluster_ids, mapping) {
+  mapping |> 
+    filter(cluster_id_new %in% cluster_ids) |> 
+    pull(cluster_id)
+}
+
+#' Subset a matrix for clusters
+#'
+#' @param cluster_stream_ids (character vector) Cluster IDs to extract
+#' @param x (matrix) Matrix of values with clusters in columns. Colnames must
+#' be cluster IDs.
+#'
+#' @returns (matrix) Matrix subset for the clusters specified.
+extract_clusters <- function(cluster_ids, x) {
+  x[,colnames(x) %in% cluster_ids]
+}
+
+
+normalize_stream_enrichment <- function(x) {
+  x - matrix(rep(x[,1], ncol(x)), nrow = nrow(x))
+}
+
+
+#' Integrate enrichment curves for a cluster stream
+#'
+#' @param x (matrix) Matrix of enrichment values (rows) across clusters (columns)
+#' @param cluster_stream (character vector) Cluster IDs for cluster stream
+#' @param normalize (logical scalar) Normalize enrichment curves before integrating
+#'
+#' @returns
+integrate_enrichment_curves <- function(x, cluster_stream, normalize = TRUE) {
+  
+  # x <- x[, colnames(x) %in% cluster_stream]
+  x <- extract_clusters(cluster_stream, x)
+
+  # If normalize, subtract nk = 2 value  
+  if (normalize) {
+    # x0 <- matrix(rep(x[,1], ncol(x)), nrow = nrow(x))
+    # x <- x - x0
+    x <- normalize_stream_enrichment(x)
+  }
+  
+  I <- apply(x, MARGIN = 1,  FUN = integrate)
+  
+  return(I)
+
+}
+
+
+#' Compute enrichment curve AUC statistics
+#'
+#' @param cluster_stream (character vector) Cluster IDs in stream
+#' @param enrichment (matrix) Pathway-by-cluster enrichment matrix
+#' @param permutation_files (character vector) Files (RDS) containing permutation samples
+#' of the same size as x
+#' @param normalize (logical scalar) Normalize enrichment curves before integrating
+#'
+#' @returns (tibble) Data frame of AUC values and associated p-values
+compute_enrichment_auc_stats <- function(cluster_stream, enrichment, 
+                                         permutation_files, normalize = TRUE) {
+ 
+  auc <-  integrate_enrichment_curves(x = enrichment, 
+                                      cluster_stream = cluster_stream,
+                                      normalize = normalize)
+
+  auc_pvals <- compute_batched_pvalues(
+    x = enrichment, 
+    batch_files = permutation_files, 
+    transform = integrate_enrichment_curves, 
+    cluster_stream = cluster_stream,
+    normalize = normalize
+  )
+
+    # Join enrichment integrals and p-values data
+  df_auc <- inner_join(enframe(auc, name = "ID", value = "AUC"),
+                       enframe(auc_pvals, name = "ID", value = "p.value"),
+                       by = "ID")
+  
+  return(df_auc)
+}
+```
+
+```{r cluster-stream-defs}
+# List of stream cluster IDs based on "new" labels
+list_cluster_streams_new_ids <- list(
+  "springgreen4" = c("2-1", "3-1", "4-1", "5-1", "6-1", "7-1", "8-1", "9-1", "10-1"),
+  "green2" = c("2-1", "3-1", "4-1", "5-1", "6-2", "7-2", "8-2", "9-2", "10-2"),
+  "darkslategrey" = c("2-1", "3-1", "4-1", "5-1", "6-2", "7-3", "8-3", "9-3", "10-3"),
+  "seagreen2" = c("2-1", "3-3", "4-1", "5-2", "6-3", "7-4", "8-4", "9-4", "10-4"),
+  "sienna2" = c("2-1", "3-1", "4-2", "5-3", "6-4", "7-5", "8-5", "9-5", "10-5"),
+  "deeppink4" = c("2-2", "3-2", "4-3", "5-4", "6-5", "7-6", "8-7", "9-8", "10-9"),
+  "darkorchid1" = c("2-2", "3-3", "4-4", "5-5", "6-6", "7-7", "8-8", "9-9", "10-10")
+)
+
+# Fetch the initial cluster labels for the streams
+list_cluster_streams_ids <- map(.x = list_cluster_streams_new_ids,
+                                .f = fetch_initial_cluster_ids,
+                                mapping = df_mouse_cluster_labels)
+```
+
+## Enrichment curve AUCs, permutation p-values, and FDR correction
+
+```{r compute-raw-auc-stats}
+# Create a pathway filter based on complete cases and pathways to keep
+idx_complete <- complete.cases(mat_E_all)
+idx_pathways_keep <- rownames(mat_E_all) %in% pathway_ids_keep
+idx_pathways <- idx_complete & idx_pathways_keep
+
+# Fetch the enrichment values for each cluster stream
+list_cluster_streams_E <- map(.x = list_cluster_streams_ids,
+                              .f = extract_clusters,
+                              x = mat_E_all)
+
+# Compute the AUC statistics for each cluster stream
+list_enrichment_auc_stats <- map(.x = list_cluster_streams_ids,
+                                 .f = compute_enrichment_auc_stats,
+                                 enrichment = mat_E_all,
+                                 permutation_files = df_permutation_files$file[1],
+                                 normalize = FALSE)
+
+# Filter for desired pathways and apply FDR correction
+list_enrichment_auc_stats <- list_enrichment_auc_stats |> 
+  map(.f = function(x) {x[idx_pathways,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+# Filter for desired pathways
+list_cluster_streams_E <- list_cluster_streams_E |> 
+  map(.f = function(x) {x[idx_pathways,]}) 
+```
+
+```{r compute-norm-auc-stats}
+# Normalize the enrichment curves for each stream
+list_cluster_streams_E_norm <- map(.x = list_cluster_streams_E, 
+                                   .f = normalize_stream_enrichment)
+
+# Compute the AUC statistics for each normalized cluster stream
+list_enrichment_auc_stats_norm <- map(.x = list_cluster_streams_ids,
+                                      .f = compute_enrichment_auc_stats,
+                                      enrichment = mat_E_all,
+                                      permutation_files = df_permutation_files$file[1],
+                                      normalize = TRUE)
+
+# Filter for desired pathways and apply FDR correction
+list_enrichment_auc_stats_norm <- list_enrichment_auc_stats_norm |> 
+  map(.f = function(x) {x[idx_pathways,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+```
+
+### Plot: Permutation p-values vs AUC
+
+Here we examine how the nominal p-values related to the AUCs across the different streams. FDR-adjusted significance is indicated at 10%.
+
+```{r plt-auc-pvals}
+# Combine raw AUC stats
+df_auc_stats <- bind_rows(list_enrichment_auc_stats, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1)
+
+# Combine norm AUC stats
+df_auc_stats_norm <- bind_rows(list_enrichment_auc_stats_norm, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1)
+
+# Plot raw AUC vs p-values
+plt_auc_pvals <- ggplot(df_auc_stats, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# Plot norm AUC vs p-values
+plt_auc_pvals_norm <- ggplot(df_auc_stats_norm, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals <- (plt_auc_pvals / plt_auc_pvals_norm) +
+  plot_annotation(caption = "Solid coloured points: q < 0.1")
+
+outfile <- "cluster_streams_auc_pvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals)
+invisible(dev.off())
+```
+
+### Plot: Permutation q-values vs p-values
+
+Here we examine the relationship between q-values and p-values for raw and normalized enrichment curve AUCs
+
+```{r plt-auc-pvals-qvals}
+plt_pvals_qvals <- ggplot(df_auc_stats, 
+                          aes(x = -log10(p.value), y = -log10(q.value),
+                              col = stream, group = stream)) + 
+  geom_line() +
+  geom_point() +
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "-log10(p-value)", 
+       y = "-log10(q-value)",
+       title = "Un-normalized") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_pvals_qvals_norm <- ggplot(df_auc_stats_norm, 
+                               aes(x = -log10(p.value), y = -log10(q.value),
+                                   col = stream, group = stream)) + 
+  geom_line() +
+  geom_point() +
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "-log10(p-value)", 
+       y = "-log10(q-value)",
+       title = "Normalized to nk = 2") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_pvals_qvals <- (plt_pvals_qvals | plt_pvals_qvals_norm) +
+  plot_annotation(title = "Enrichment curve AUC p-values and q-values")
+
+outfile <- "cluster_streams_pvals_qvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(pw_pvals_qvals)
+invisible(dev.off())
+```
+
+### Plot: p-values for raw vs normalized enrichment curves
+
+Here we directly compare the p-values between raw and normalized enrichment curve AUCs
+
+```{r plt-pvals-raw-norm}
+plt_norm_raw_pvals <- inner_join(
+  df_auc_stats |> 
+    select(ID, stream, p.value.raw = p.value),
+  df_auc_stats_norm |> 
+    select(ID, stream, p.value.norm = p.value),
+  by = c("ID", "stream")
+) |> 
+  ggplot(aes(x = -log10(p.value.raw), y = -log10(p.value.norm),
+             col = stream)) +
+  geom_point(size = 0.3) +
+  annotate(geom = "segment", x = 0, y = 0, xend = 3, yend = 3, col = "grey70") +
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids)) + 
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) + 
+  scale_x_continuous(breaks = c(0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.3, 2, 3)) +
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Un-normalized AUC p-values (-log10)",
+       y = "Normalized AUC p-values (-log10)",
+       title = "Comparison of AUC p-values between normalized and raw enrichment curves") +
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+outfile <- "cluster_streams_norm_vs_raw_pvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(3, "in"))
+print(plt_norm_raw_pvals)
+invisible(dev.off())
+```
+
+### Table:
+
+Here we examine the number of significant pathways in each cluster stream, both in terms of nominal and FDR-adjusted p-values.
+
+```{r tally-auc-pvals-qvals}
+tally_significant_pathways <- function(x, column = "p.value", alpha = 0.05) {
+  sum(x[[column]] < alpha)
+}
+
+map_dbl(.x = list_enrichment_auc_stats,
+        .f = tally_significant_pathways, 
+        column = "p.value") |> 
+  enframe(name = "stream", value = "p_significant_raw") |> 
+  left_join(map_dbl(.x = list_enrichment_auc_stats_norm,
+                    .f = tally_significant_pathways, 
+                    column = "p.value") |> 
+              enframe(name = "stream", value = "p_significant_norm"),
+            by = "stream") |> 
+  left_join(map_dbl(.x = list_enrichment_auc_stats,
+                    .f = tally_significant_pathways, 
+                    column = "q.value") |> 
+              enframe(name = "stream", value = "q_significant_raw"),
+            by = "stream") |> 
+  left_join(map_dbl(.x = list_enrichment_auc_stats_norm,
+                    .f = tally_significant_pathways, 
+                    column = "q.value") |> 
+              enframe(name = "stream", value = "q_significant_norm"),
+            by = "stream") 
+```
+
+### Plot: Normalized enrichment curves for all pathways
+
+Plot normalized enrichment curves and AUC values for all pathways for each cluster stream
+
+```{r plt-enrichment-curves}
+plot_cluster_stream_enrichment <- function(stream, enrichment, stats) {
+  
+  plt_stream_E_curve <- enrichment[[stream]] |> 
+    as_tibble(rownames = "ID") |> 
+    pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "E") |> 
+    separate(col = "cluster_id", into = c("nk", "k"), sep = "-") |> 
+    mutate(nk = as.integer(nk)) |> 
+    left_join(mutate(stats[[stream]], significant = p.value < 0.05)
+              , by = "ID") |> 
+    ggplot(aes(x = nk, y = E, group = ID, 
+               colour = significant, alpha = significant)) + 
+    geom_line() + 
+    scale_x_continuous(breaks = seq(0, 10, 1)) + 
+    scale_colour_manual(values = c("grey70", stream), guide = "none") +
+    scale_alpha_manual(values = c(0.2, 0.5), guide = "none") +
+    labs(x = "Cluster solution (nk)",
+         y = "E - E(nk = 2)",
+         title = paste0("Enrichment curves and stats for ", stream, " cluster stream")) +
+    theme_bw() +
+    theme(panel.grid.minor.x = element_blank())
+  
+  plt_stream_AUC <- stats[[stream]] |> 
+    mutate(stats[[stream]], significant = p.value < 0.05) |> 
+    ggplot(aes(x = AUC, y = -log10(p.value), fill = significant)) + 
+    geom_point(shape = 21) +
+    geom_hline(yintercept = -log10(0.05), col = "red") +
+    coord_cartesian(ylim = c(0, 3)) + 
+    scale_fill_manual(values = c("grey70", stream), guide = "none") +
+    scale_y_continuous(breaks = c(0, 1.3, 2, 3)) +
+    labs(y = "-log10(p-value)") + 
+    theme_bw() +
+    theme(panel.grid.minor = element_blank())
+  
+  plt_stream <- (plt_stream_E_curve | plt_stream_AUC) +
+    plot_layout(widths = c(0.6, 0.4))
+  
+  outfile <- paste0("cluster_stream_", stream, "_all_pathways.pdf")
+  outfile <- file.path(output_dir, outfile)
+  pdf(file = outfile,
+      width = unit(10, "in"),
+      height = unit(5, "in"))
+  print(plt_stream)
+  invisible(dev.off())
+  
+}
+
+out <- map(.x = names(list_cluster_streams_E_norm),
+           .f = plot_cluster_stream_enrichment,
+           enrichment = list_cluster_streams_E_norm, 
+           stats = list_enrichment_auc_stats_norm)
+
+```
+
+### Export cluster stream stats
+
+```{r}
+
+outfile <- "cluster_streams_auc_stats.csv"
+outfile <- file.path(output_dir, outfile)
+df_auc_stats |> 
+  select(-q_significant) |> 
+  left_join(select(df_reactome, ID = IDBader, B, Name, Root, level), by = "ID") |> 
+  select(Stream = stream, ID, Pathway = Name, PathwaySize = B, ReactomeRoot = Root, 
+         ReactomeLevel = level, AUC, p.value, q.value) |> 
+  write_csv(file = outfile)
+```
+
+### Storey pFDR
+
+```{r}
+library(qvalue)
+data("hedenfalk")
+df_hedenfalk <- tibble(p.value = hedenfalk$p) |> 
+  mutate(q.value = p.adjust(p.value, method = "BH"),
+         q.value.storey = qvalue(p.value)$qvalues)
+
+df_hedenfalk
+```
+
+```{r}
+ggplot(df_hedenfalk, aes(x = p.value)) + 
+  geom_histogram()
+```
+
+```{r}
+ggplot(df_hedenfalk, aes(x = -log10(q.value), y = -log10(q.value.storey))) + 
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, col = "red")
+```
+
+```{r}
+tmp <- df_auc_stats |> 
+  filter(stream == "seagreen2") |> 
+  mutate(q.value = p.adjust(p.value, method = "BH"),
+         q.value.storey = qvalue(p.value)$qvalues)
+
+tmp |> 
+  filter(p.value < 1) |> 
+  mutate(q.value.lt1 = p.adjust(p.value, method = "BH")) |> 
+  ggplot(aes(x = -log10(q.value), y = -log10(q.value.lt1))) + 
+  geom_point()
+```
+
+```{r}
+ggplot(filter(tmp, p.value < 1), aes(x = p.value)) + 
+  geom_histogram()
+```
+
+```{r}
+ggplot(tmp, aes(x = -log10(q.value), y = -log10(q.value.storey))) + 
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, col = "red")
+```
+
+### Pathway prevalence in permutations
+
+```{r}
+file <- "outputs/mouse_enrichment_permutation/cluster_pathway_auc_nulls_1_1000.rds"
+df_auc_stats_permutations <- readRDS(file)
+
+df_auc_stats_permutations <- df_auc_stats_permutations |> 
+  mutate(significant = p.value < 0.05)
+```
+
+For each pathway, how many times is it in the top N?
+
+```{r}
+top_n_thresholds <- seq(10, 100, by = 10)
+
+
+list_top_n <- vector(mode = "list", length = length(list_cluster_streams_ids))
+names(list_top_n) <- names(list_cluster_streams_ids)
+for (l in seq_along(list_top_n)) {
+  
+  df_stream <- df_auc_stats_permutations |> 
+    filter(stream == names(list_cluster_streams_ids[l])) 
+  
+  list_top_n[[l]] <- vector(mode = "list", length = length(top_n_thresholds))
+  for (ll in seq_along(top_n_thresholds)) {
+    list_top_n[[l]][[ll]] <- df_stream |>
+      group_by(permutation_id) |> 
+      top_n(n = -top_n_thresholds[ll], wt = p.value) |> 
+      ungroup() |> 
+      pull(ID) |> 
+      table() |> 
+      enframe(name = "ID", value = "num_top_n") |> 
+      mutate(num_top_n = as.numeric(num_top_n),
+             threshold = top_n_thresholds[ll])
+  }
+  
+  list_top_n[[l]] <- bind_rows(list_top_n[[l]])
+  
+}
+
+df_top_n <- bind_rows(list_top_n, .id = "stream")
+
+df_top_n <- df_top_n |> 
+    mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+```
+
+```{r}
+plt <- df_top_n |> 
+  filter(threshold == 10) |> 
+  ggplot(aes(x = ID, y = num_top_n, fill = stream)) + 
+  geom_col() +
+  facet_grid(stream~.) + 
+  scale_fill_manual(values = names(list_cluster_streams_ids), guide = "none") + 
+  labs(x = "Pathways", y = "Number of permutations",
+       title = "Number of permutations each pathway was in the top 10 most significant pathways") + 
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank(),
+        axis.text.x = element_blank(),
+        axis.ticks.x = element_blank())
+
+outfile <- "cluster_streams_auc_permutations_top_10.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+hist_thresh <- 30
+
+plt <- df_top_n |> 
+  filter(threshold == 10) |> 
+  ggplot(aes(x = num_top_n, fill = stream)) +
+  geom_histogram(col = "grey50", binwidth = 2) +
+  geom_vline(xintercept = hist_thresh, col = "black") +
+  facet_wrap(~stream, ncol = 4) + 
+  scale_fill_manual(values = names(list_cluster_streams_ids), guide = "none") + 
+  labs(x = "Number of permutations", y = NULL) + 
+  theme_bw() 
+
+outfile <- "cluster_streams_auc_permutations_top_10_hist.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+pathways_10_hist_thresh <- df_top_n |> 
+  filter(threshold == 10) |> 
+  filter(num_top_n > hist_thresh) |> 
+  pull(ID) |> 
+  unique()
+
+plt <- df_top_n |> 
+  filter(threshold == 10) |> 
+  filter(ID %in% pathways_10_hist_thresh) |> 
+    ggplot(aes(x = ID, y = num_top_n, fill = stream)) + 
+  geom_col() +
+  facet_grid(stream~.) + 
+  scale_fill_manual(values = names(list_cluster_streams_ids), guide = "none") + 
+  labs(x = "Pathways", y = "Number of permutations",
+       title = "Number of permutations each pathway was in the top 10 most significant pathways",
+       subtitle = "Pathway subset based on counts > 30") + 
+  theme_bw() +
+  theme(panel.grid.major.x = element_blank(),
+        panel.grid.minor.x = element_blank(),
+        axis.text.x = element_blank(),
+        axis.title.x = element_blank(),
+        axis.ticks.x = element_blank())
+
+outfile <- "cluster_streams_auc_permutations_top_10_thresh.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+df_top_n_10 <- df_top_n |> 
+  filter(threshold == 10) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+plt <- df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+ggplot(aes(x = stream, y = fct_rev(ID), fill = num_top_n)) +
+  geom_tile() +
+  scale_x_discrete(expand = expansion()) +
+  scale_y_discrete(expand = expansion()) +
+  scale_fill_viridis_c(option = "magma") + 
+  labs(x = "Cluster stream", y = "Pathways", 
+       fill = "Number of permutations") +
+  theme_bw() +
+  theme(axis.text.y = element_blank(),
+        axis.ticks.y = element_blank(),
+        axis.text.x = element_text(colour = names(list_cluster_streams_ids)),
+        panel.grid = element_blank())
+  
+outfile <- "cluster_streams_auc_permutations_top_10_thresh_heatmap.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(8, "in"),
+    height = unit(5, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+df_top_n
+```
+
+```{r}
+df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+  filter(stream == "sienna2") |> 
+  arrange(desc(num_top_n)) |> 
+  filter(num_top_n > 40) 
+```
+
+```{r}
+df_auc_stats_permutations |> 
+  filter(stream == "sienna2") |> 
+  group_by(permutation_id) |> 
+  top_n(n = -10, wt = p.value) |>
+  ungroup()
+```
+
+```{r}
+pathways_sienna2_top <- df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+  filter(stream == "sienna2") |> 
+  arrange(desc(num_top_n)) |> 
+  filter(num_top_n > 40) |> 
+  pull(ID)
+
+permutation_seeds <- df_auc_stats_permutations |> 
+  filter(stream == "sienna2") |> 
+  group_by(permutation_id) |> 
+  top_n(n = -10, wt = p.value) |>
+  ungroup() |> 
+  filter(ID %in% pathways_sienna2_top) |> 
+  group_by(permutation_id) |> 
+  count() |> 
+  arrange(desc(n)) |> 
+  pull(permutation_id)
+
+pathway_i <- 2
+
+permutation_seeds <- df_auc_stats_permutations |> 
+  filter(stream == "sienna2") |> 
+  group_by(permutation_id) |> 
+  top_n(n = -10, wt = p.value) |>
+  ungroup() |> 
+  filter(ID %in% pathways_sienna2_top[pathway_i]) |> 
+  pull(permutation_id)
+
+
+
+idx_sienna2 <- df_clusters$nk5 == 3
+
+mat_sienna2_membership <- matrix(data = FALSE, nrow = nrow(df_clusters), ncol = length(permutation_seeds))
+rownames(mat_sienna2_membership) <- df_clusters$ID
+
+for (i in seq_along(permutation_seeds)) {
+  
+  # Sample rows (models) while keeping all labels fixed
+  set.seed(permutation_seeds[i])
+  idx_sample <- sample(seq_len(nrow(df_clusters)),
+                       size = nrow(df_clusters),
+                       replace = FALSE)
+  
+  models_sample_sienna2 <- df_clusters$ID[idx_sample][idx_sienna2]
+  
+  mat_sienna2_membership[,i] <- df_clusters$ID %in% models_sample_sienna2
+}
+
+
+colnames(mat_sienna2_membership) <- paste0("S", permutation_seeds)
+
+mat_sienna2_membership_num <- mat_sienna2_membership |> 
+  as.numeric() |> 
+  matrix(nrow = nrow(mat_sienna2_membership),
+         ncol = ncol(mat_sienna2_membership))
+rownames(mat_sienna2_membership_num) <- rownames(mat_sienna2_membership)
+colnames(mat_sienna2_membership_num) <- colnames(mat_sienna2_membership)
+
+hc_models_out <- hclust(dist(mat_sienna2_membership_num))
+hc_seeds_out <- hclust(dist(t(mat_sienna2_membership_num)))
+
+
+plt <- mat_sienna2_membership |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "seed", values_to = "membership") |> 
+  mutate(seed = factor(seed, levels = hc_seeds_out$labels[hc_seeds_out$order]),
+         ID = factor(ID, levels = hc_models_out$labels[hc_models_out$order])) |> 
+  ggplot(aes(x = seed, y = ID, fill = membership)) + 
+  geom_tile(col = "grey80") +
+  scale_fill_manual(values = c("white", "red")) +
+  labs(x = "Permutations", y = "Models") +
+  theme_bw() +
+  theme(axis.text.x = element_blank(),
+        axis.ticks.x = element_blank(),
+        axis.text.y = element_text(size = 6))
+
+outfile <- paste0("sienna2_membership_heatmap_", pathway_i, ".pdf")
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(8, "in"),
+    height = unit(10, "in"))
+print(plt)
+invisible(dev.off())
+```
+
+```{r}
+df_top_n_10 |> 
+filter(ID %in% pathways_10_hist_thresh) |> 
+  select(-threshold) |> 
+  pivot_wider(id_cols = "ID", names_from = "stream", values_from = "num_top_n")
+```
+
+```{r}
+df_auc_stats_permutations_counts <- df_auc_stats_permutations |> 
+  group_by(ID, stream) |> 
+  summarise(n_significant = sum(significant)) |>  
+  ungroup()
+
+tmp <- df_auc_stats_permutations_counts |> 
+  filter(stream == "seagreen2")
+
+
+```
+
+```{r}
+set.seed(123)
+pathway_sample <- df_auc_stats_permutations |> 
+  pull(ID) |> 
+  unique() |> 
+  sample(size = 1)
+
+
+df_auc_stats_permutations |> 
+  filter(stream == "seagreen2", 
+         ID == pathway_sample) |> 
+  ggplot(aes(x = AUC, y = -log10(p.value))) + 
+  geom_point()
+```
+
+### Permutations without AndR
+
+```{r}
+file <- file.path(enrichment_dir, "permutations_no_andr", "cluster_pathway_enrichment_permutations_1_1000.rds")
+
+# Import permutations enrichment values
+samples_batch_no_andr <- simplify2array(
+  map(.x = readRDS(file = file), 
+      .f = function(x){x$result$enrichment})
+)
+gc()
+
+idx_no_andr <- colnames(mat_E_all) %in% colnames(samples_batch_no_andr)
+mat_E_all_no_andr <- mat_E_all[,idx_no_andr]
+
+list_cluster_streams_ids_no_andr <- list_cluster_streams_ids[names(list_cluster_streams_ids) != "sienna2"]
+```
+
+```{r}
+# Compute the AUC statistics for each cluster stream
+list_enrichment_auc_stats_no_andr <- map(.x = list_cluster_streams_ids_no_andr,
+                                         .f = compute_enrichment_auc_stats,
+                                         enrichment = mat_E_all_no_andr,
+                                         permutation_files = file,
+                                         normalize = FALSE)
+
+# Filter for desired pathways and apply FDR correction
+list_enrichment_auc_stats_no_andr <- list_enrichment_auc_stats_no_andr |> 
+  map(.f = function(x) {x[idx_pathways,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+```
+
+```{r}
+# Combine raw AUC stats
+df_auc_stats_no_andr <- bind_rows(list_enrichment_auc_stats_no_andr, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids_no_andr))) |> 
+  mutate(q_significant = q.value < 0.1)
+```
+
+```{r}
+
+df_auc_stats_rm_andr <- df_auc_stats |> 
+  mutate(stream = as.character(stream)) |> 
+  filter(stream != "sienna2") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids_no_andr)))
+
+# Plot raw AUC vs p-values
+plt_auc_pvals_rm_andr <- ggplot(df_auc_stats_rm_andr, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized) with AndR") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+# Plot norm AUC vs p-values
+plt_auc_pvals_no_andr <- ggplot(df_auc_stats_no_andr, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80") +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized) without AndR") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_andr_compare <- (plt_auc_pvals_rm_andr / plt_auc_pvals_no_andr) +
+  plot_annotation(caption = "Solid coloured points: q < 0.1")
+
+outfile <- "cluster_streams_auc_pvals_andr_compare.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_andr_compare)
+invisible(dev.off())
+```
+
+```{r}
+df_auc_stats_compare_andr <- inner_join(df_auc_stats_no_andr |> 
+             rename(AUC.no.andr = AUC, p.value.no.andr = p.value, q.value.no.andr = q.value),
+           df_auc_stats_rm_andr,
+           by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids_no_andr)))
+  # mutate(q_significant = q.value < 0.1)
+
+plt_andr_compare_pvals <- ggplot(df_auc_stats_compare_andr, 
+                          aes(x = -log10(p.value), y = -log10(p.value.no.andr),
+                              col = stream, group = stream)) + 
+  geom_point(size = 0.8) +
+  geom_abline(intercept = 0, slope = 1, col = "red") +
+    facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  labs(x = "p-values with AndR (-log10)", 
+       y = "p-values without AndR (-log10)",
+       title = "Comparison of p-values") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_andr_compare_qvals <- ggplot(df_auc_stats_compare_andr, 
+                          aes(x = -log10(q.value), y = -log10(q.value.no.andr),
+                              col = stream, group = stream)) + 
+  geom_point() +
+  geom_abline(intercept = 0, slope = 1, col = "red") +
+    facet_wrap(~stream, ncol = length(list_cluster_streams_ids_no_andr),
+             scales = "free_x") +
+  coord_cartesian(xlim = c(0, 3), ylim = c(0, 3)) +
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids_no_andr), guide = "none") +
+  labs(x = "q-values with AndR (-log10)", 
+       y = "q-values without AndR (-log10)",
+       title = "Comparison of q-values") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_pvals_qvals_andr_compare <- (plt_andr_compare_pvals / plt_andr_compare_qvals) +
+  plot_annotation(title = "Comparison between permutations with and without AndR")
+
+outfile <- "cluster_streams_pvals_qvals_andr_compare.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_pvals_qvals_andr_compare)
+invisible(dev.off())
+```
+
+## Enrichment curves etc. for PCA pathway subset
+
+```{r filter-pathway-subset}
+# Filter for PCA pathway subset
+idx_pathway_subset <- rownames(list_cluster_streams_E[[1]]) %in% df_pathway_subset$ID
+
+# Subset cluster stream pathways for PCA subset
+list_cluster_streams_E_subset <- map(.x = list_cluster_streams_E, 
+                                     .f = function(x) {x[idx_pathway_subset,]})
+
+# Filter for pathway subset and apply FDR correction
+list_enrichment_auc_stats_subset <- list_enrichment_auc_stats |> 
+  map(.f = function(x) {x[idx_pathway_subset,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+
+# Subset cluster stream pathways for PCA subset
+list_cluster_streams_E_norm_subset <- map(.x = list_cluster_streams_E_norm, 
+                                          .f = function(x) {x[idx_pathway_subset,]})
+
+# Filter for desired pathways and apply FDR correction
+list_enrichment_auc_stats_norm_subset <- list_enrichment_auc_stats_norm |> 
+  map(.f = function(x) {x[idx_pathway_subset,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+```
+
+### Plot: Permutation p-values vs AUC
+
+```{r plt-auc-pvals-subset}
+df_auc_stats_subset <- bind_rows(list_enrichment_auc_stats_subset, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1) 
+
+df_auc_stats_norm_subset <- bind_rows(list_enrichment_auc_stats_norm_subset, .id = "stream") |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids))) |> 
+  mutate(q_significant = q.value < 0.1)
+
+plt_auc_pvals_subset <- ggplot(df_auc_stats_subset, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80", size = 2) +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_auc_pvals_norm_subset <- ggplot(df_auc_stats_norm_subset, 
+       aes(x = AUC, y = -log10(p.value), col = stream, shape = q_significant)) +
+  geom_point(fill = "grey80", size = 2) +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  scale_shape_manual(values = c(21, 16), guide = "none") + 
+  labs(x = "AUC",
+       y = "-log10(p-value)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_subset <- (plt_auc_pvals_subset / plt_auc_pvals_norm_subset) +
+  plot_annotation(caption = "Solid coloured points: q < 0.1")
+
+outfile <- "cluster_streams_auc_pvals_subset.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(10, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_subset)
+invisible(dev.off())
+```
+
+## Import enrichment AUC nulls
+
+```{r import-permutations}
+batch_file <- df_permutation_files$file[1]
+
+# Import permutations enrichment values
+samples_batch <- simplify2array(
+  map(.x = readRDS(file = batch_file), 
+      .f = function(x){x$result$enrichment})
+)
+gc()
+```
+
+```{r functions}
+#' Compute enrichment curve AUC null distributions
+#'
+#' @param cluster_stream (character vector) Cluster stream IDs
+#' @param samples (array) 3D array of pathways by clusters by samples
+#' @param normalize (logical scalar) Normalize enrichment curves before integrating
+#'
+#' @returns (matrix) Matrix of pathways by samples with AUC values
+compute_auc_nulls <- function(cluster_stream, samples, normalize = TRUE) {
+
+B <- dim(samples)[3]
+mat_auc_nulls <- matrix(data = 0, nrow = nrow(samples), ncol = B)
+for (b in 1:B) {
+  mat_auc_nulls[,b] <- integrate_enrichment_curves(
+    x = samples[,,b], 
+    cluster_stream = cluster_stream,
+    normalize = normalize
+    )
+}
+
+rownames(mat_auc_nulls) <- rownames(samples)
+colnames(mat_auc_nulls) <- paste0("X", 1:ncol(mat_auc_nulls))
+
+return(mat_auc_nulls)
+
+}
+```
+
+```{r compute-auc-nulls}
+# Compute enrichment curve AUC null distributions
+list_auc_nulls <- map(.x = list_cluster_streams_ids, 
+                      .f = compute_auc_nulls, 
+                      samples = samples_batch, 
+                      normalize = FALSE)
+
+# Filter for desired pathways
+list_auc_nulls <- list_auc_nulls |> 
+  map(.f = function(x) {x[idx_pathways,]})  
+
+# Compute normalized enrichment curve AUC null distributions
+list_auc_nulls_norm <- map(.x = list_cluster_streams_ids, 
+                           .f = compute_auc_nulls, 
+                           samples = samples_batch, 
+                           normalize = TRUE)
+
+# Filter for desired pathways
+list_auc_nulls_norm <- list_auc_nulls_norm |> 
+  map(.f = function(x) {x[idx_pathways,]})  
+```
+
+### Plot: Enrichment curves with small AUC but significant
+
+Some of the significant enrichment curves have small AUC compared to others. Let's make sure that isn't an error
+
+```{r}
+# df_small_auc <- df_enrichment_cluster_stream_auc |> 
+#   filter(p.value < 0.05) |> 
+#   arrange(AUC) |> 
+#   head(n = 6)
+# 
+# plt_small_auc_1 <- df_enrichment_cluster_stream |> 
+#   semi_join(df_small_auc, by = "ID") |> 
+#   ggplot(aes(x = nk, y = E_norm, group = Name, col = Name)) + 
+#   geom_line() +
+#   geom_hline(yintercept = 0, linetype = "dashed") + 
+#   scale_x_continuous(breaks = seq(0, 10, 1)) + 
+#     labs(x = "Cluster solution (nk)",
+#        y = "E - E(nk = 2)",
+#        col = NULL) +
+#   theme_bw() +
+#   theme(panel.grid.minor.x = element_blank())
+# 
+# plt_small_auc_2 <- df_auc_nulls |> 
+#   semi_join(df_small_auc, by = "ID") |> 
+#   ggplot(aes(x = AUC)) + 
+#   geom_histogram(fill = "grey70", col = "grey20") +
+#   geom_vline(data = df_small_auc, 
+#              mapping = aes(xintercept = AUC),
+#              col = "red") + 
+#   facet_wrap(~Name, ncol = 3) +
+#   labs(y = NULL) + 
+#   theme_bw()
+# 
+# (plt_small_auc_1 / plt_small_auc_2)
+```
+
+Significance makes sense given the null distributions
+
+## Max-AUC familywise error correction
+
+Let's see if using a different multiple corrections method does anything. Using a "max T" type procedure.
+
+```{r functions}
+#' Compute maxT p-values for enrichment curve AUCs
+#'
+#' @param stream (character vector) Cluster IDs in stream
+#' @param stats (tibble) Data frame containing AUC stats across pathways
+#' @param samples (matrix) Matrix of AUC null distributions across pathways
+#'
+#' @returns (numeric vector) MaxT p-values across pathways
+compute_auc_maxT_pvalues <- function(stream, stats, samples) {
+  pvals <- compute_maxT_pvalues(x = stats[[stream]][["AUC"]], 
+                                samples = samples[[stream]])
+  names(pvals) <- stats[[stream]][["ID"]]
+  return(pvals)
+}
+
+# Compute maxT p-values using AUCs
+list_auc_maxT_pvals <- map(.x = names(list_enrichment_auc_stats),
+                           .f = compute_auc_maxT_pvalues,
+                           stats = list_enrichment_auc_stats,
+                           samples = list_auc_nulls)
+names(list_auc_maxT_pvals) <- names(list_enrichment_auc_stats)
+
+# Compute maxT p-values using normalized curve AUCs
+list_auc_maxT_pvals_norm <- map(.x = names(list_enrichment_auc_stats_norm),
+                           .f = compute_auc_maxT_pvalues,
+                           stats = list_enrichment_auc_stats_norm,
+                           samples = list_auc_nulls_norm)
+names(list_auc_maxT_pvals_norm) <- names(list_enrichment_auc_stats_norm)
+```
+
+### Plot: MaxT p-values vs AUC
+
+Examine the relationship between MaxT p-values and AUC across all streams, both for raw and normalized enrichment curves
+
+```{r plt-auc-pvals-maxT}
+df_auc_stats_maxT <- list_auc_maxT_pvals |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals), each = sum(idx_pathways))) |> 
+  right_join(df_auc_stats, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+df_auc_stats_maxT_norm <- list_auc_maxT_pvals_norm |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_norm), each = sum(idx_pathways))) |> 
+  right_join(df_auc_stats_norm, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+plt_auc_pvals_maxT <- ggplot(df_auc_stats_maxT, 
+                             aes(x = AUC, y = -log10(p.value.maxT), 
+                                 col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_auc_pvals_maxT_norm <- ggplot(df_auc_stats_maxT_norm, 
+       aes(x = AUC, y = -log10(p.value.maxT), col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_maxT <- (plt_auc_pvals_maxT / plt_auc_pvals_maxT_norm)
+
+outfile <- "cluster_streams_auc_pvals_maxT.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_maxT)
+invisible(dev.off())
+```
+
+### Standardized AUC
+
+Running a max-T procedure on raw enrichment values doesn't make much sense because the fold-enrichment varies substantially across pathways. So let's compute a standardized AUC based on the null distributions.
+
+```{r functions}
+#' Standardize null distributions
+#'
+#' @param samples (matrix) Statistics for pathways-by-samples
+#'
+#' @returns (matrix) Standardize statistics
+standardize_nulls <- function(samples) {
+  
+  # Compute rowwise means and standard deviations
+  means <- apply(samples, MARGIN = 1, FUN = mean)
+  sdevs <- apply(samples, MARGIN = 1, FUN = sd)
+  
+  # Reshape summary statistics to match the full data
+  sample_means <- matrix(rep(means, each = ncol(samples)),
+                         ncol = ncol(samples),
+                         nrow = nrow(samples), 
+                         byrow = TRUE)
+  
+  sample_sdevs <- matrix(rep(sdevs, each = ncol(samples)), 
+                         ncol = ncol(samples),
+                         nrow = nrow(samples),
+                         byrow = TRUE)
+  
+  # Standardize the samples
+  samples_scaled <- (samples - sample_means)/sample_sdevs
+  
+  return(samples_scaled)
+  
+}
+
+
+#' Standardize enrichment curve AUC statistics
+#'
+#' @param stream (character scalar) Cluster stream ID
+#' @param stats (list) List of enrichment curve AUC stats
+#' @param samples (list) List of AUC null distributions
+#'
+#' @returns (tibble) Data frame of standardized stats
+standardize_auc_stats <- function(stream, stats, samples) {
+  
+  df_means <- samples[[stream]] |> 
+    apply(MARGIN = 1, FUN = mean) |> 
+    enframe(name = "ID", value = "AUC_mean")
+  
+  df_sdevs <- samples[[stream]] |> 
+    apply(MARGIN = 1, FUN = sd) |> 
+    enframe(name = "ID", value = "AUC_sdev")
+  
+  out <- stats[[stream]] |> 
+    left_join(df_means, by = "ID") |> 
+    left_join(df_sdevs, by = "ID") |> 
+    mutate(AUC = (AUC - AUC_mean)/AUC_sdev)
+  
+  return(out)
+  
+}
+```
+
+```{r compute-scaled-auc-stats}
+# Standardize AUC null distributions
+list_auc_nulls_scaled <- map(.x = list_auc_nulls, .f = standardize_nulls)
+
+# Standardize AUC stats
+list_auc_stats_scaled <- map(.x = names(list_enrichment_auc_stats),
+                             .f = standardize_auc_stats,
+                             stats = list_enrichment_auc_stats,
+                             samples = list_auc_nulls)
+names(list_auc_stats_scaled) <- names(list_enrichment_auc_stats)
+
+# Some pathways have no variance across permutations. Remove these
+mat_na <- is.na(list_auc_nulls_scaled[[1]])
+idx_pathways_all_null <- rowSums(mat_na) == ncol(mat_na)
+list_auc_nulls_scaled <- map(.x = list_auc_nulls_scaled,
+                             .f = function(x) {x[!idx_pathways_all_null,]})
+list_auc_stats_scaled <- map(.x = list_auc_stats_scaled, 
+                             .f = function(x) {x[!idx_pathways_all_null,]})
+
+# Compute maxT p-values using AUCs
+list_auc_maxT_pvals_scaled <- map(.x = names(list_auc_stats_scaled),
+                                  .f = compute_auc_maxT_pvalues,
+                                  stats = list_auc_stats_scaled,
+                                  samples = list_auc_nulls_scaled)
+names(list_auc_maxT_pvals_scaled) <- names(list_auc_stats_scaled)
+```
+
+```{r compute-normed-scaled-auc-stats}
+# Standardize AUC null distributions
+list_auc_nulls_norm_scaled <- map(.x = list_auc_nulls_norm, .f = standardize_nulls)
+
+# Standardize AUC stats
+list_auc_stats_norm_scaled <- map(.x = names(list_enrichment_auc_stats_norm),
+                             .f = standardize_auc_stats,
+                             stats = list_enrichment_auc_stats_norm,
+                             samples = list_auc_nulls_norm)
+names(list_auc_stats_norm_scaled) <- names(list_enrichment_auc_stats_norm)
+
+list_auc_nulls_norm_scaled <- map(.x = list_auc_nulls_norm_scaled, 
+                                  .f = function(x) {x[!idx_pathways_all_null,]})
+list_auc_stats_norm_scaled <- map(.x = list_auc_stats_norm_scaled, 
+                                  .f = function(x) {x[!idx_pathways_all_null,]})
+
+
+
+# Compute maxT p-values using AUCs
+list_auc_maxT_pvals_norm_scaled <- map(.x = names(list_auc_stats_norm_scaled),
+                                       .f = compute_auc_maxT_pvalues,
+                                       stats = list_auc_stats_norm_scaled,
+                                       samples = list_auc_nulls_norm_scaled)
+names(list_auc_maxT_pvals_norm_scaled) <- names(list_auc_stats_norm_scaled)
+```
+
+#### Plot: MaxT p-values vs AUC
+
+```{r}
+ggplot(df_auc_stats_scaled, aes(x = AUC, y = -log10(p.value))) +
+  geom_point() +
+  facet_wrap(~stream, ncol = 7) 
+```
+
+```{r plt-auc-pvals-maxT-scaled}
+
+df_auc_stats_scaled <- bind_rows(list_auc_stats_scaled, .id = "stream") 
+
+df_auc_stats_scaled <- list_auc_maxT_pvals_scaled |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_scaled),
+                      each = sum(!idx_pathways_all_null))) |> 
+  right_join(df_auc_stats_scaled, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+
+df_auc_stats_norm_scaled <- bind_rows(list_auc_stats_norm_scaled, .id = "stream") 
+df_auc_stats_norm_scaled <- list_auc_maxT_pvals_norm_scaled |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_norm_scaled),
+                      each = sum(!idx_pathways_all_null))) |> 
+  right_join(df_auc_stats_norm_scaled, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+
+plt_auc_pvals_maxT_scaled <- ggplot(df_auc_stats_scaled, 
+                             aes(x = AUC, y = -log10(p.value.maxT), 
+                                 col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_auc_pvals_maxT_norm_scaled <- ggplot(df_auc_stats_norm_scaled, 
+                                         aes(x = AUC, y = -log10(p.value.maxT), col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_maxT_scaled <- (plt_auc_pvals_maxT_scaled / plt_auc_pvals_maxT_norm_scaled)
+
+outfile <- "cluster_streams_auc_pvals_maxT_scaled.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_maxT_scaled)
+invisible(dev.off())
+```
+
+### Pathway subset
+
+```{r}
+idx_pathway_subset_maxT <- list_auc_stats_scaled[[1]][["ID"]] %in% df_pathway_subset$ID
+
+list_auc_stats_scaled_subset <- list_auc_stats_scaled |> 
+  map(.f = function(x){x[idx_pathway_subset_maxT,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+list_auc_nulls_scaled_subset <- map(.x = list_auc_nulls_scaled,
+                                    .f = function(x){x[idx_pathway_subset_maxT,]})
+
+list_auc_maxT_pvals_scaled_subset <- map(.x = names(list_auc_stats_scaled_subset),
+                                         .f = compute_auc_maxT_pvalues,
+                                         stats = list_auc_stats_scaled_subset,
+                                         samples = list_auc_nulls_scaled_subset)
+names(list_auc_maxT_pvals_scaled_subset) <- names(list_auc_stats_scaled_subset)
+```
+
+```{r}
+list_auc_stats_norm_scaled_subset <- list_auc_stats_norm_scaled |> 
+  map(.f = function(x){x[idx_pathway_subset_maxT,]}) |> 
+  map(.f = function(x) {mutate(x, q.value = p.adjust(p.value, method = "fdr"))})
+
+list_auc_nulls_norm_scaled_subset <- map(.x = list_auc_nulls_norm_scaled,
+                                    .f = function(x){x[idx_pathway_subset_maxT,]})
+
+list_auc_maxT_pvals_norm_scaled_subset <- map(.x = names(list_auc_stats_norm_scaled_subset),
+                                         .f = compute_auc_maxT_pvalues,
+                                         stats = list_auc_stats_norm_scaled_subset,
+                                         samples = list_auc_nulls_norm_scaled_subset)
+names(list_auc_maxT_pvals_norm_scaled_subset) <- names(list_auc_stats_norm_scaled_subset)
+```
+
+#### Plot: MaxT p-values vs AUC
+
+```{r plt-auc-pvals-maxT-scaled}
+df_auc_stats_scaled_subset <- bind_rows(list_auc_stats_scaled_subset, .id = "stream") 
+
+df_auc_stats_scaled_subset <- list_auc_maxT_pvals_scaled_subset |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_scaled_subset),
+                      each = sum(idx_pathway_subset_maxT))) |> 
+  right_join(df_auc_stats_scaled_subset, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+
+df_auc_stats_norm_scaled_subset <- bind_rows(list_auc_stats_norm_scaled_subset, .id = "stream") 
+df_auc_stats_norm_scaled_subset <- list_auc_maxT_pvals_norm_scaled_subset |> 
+  reduce(.f = c) |> 
+  enframe(name = "ID", value = "p.value.maxT") |> 
+  mutate(stream = rep(names(list_auc_maxT_pvals_norm_scaled_subset),
+                      each = sum(idx_pathway_subset_maxT))) |> 
+  right_join(df_auc_stats_norm_scaled_subset, by = c("ID", "stream")) |> 
+  mutate(stream = factor(stream, levels = names(list_cluster_streams_ids)))
+
+plt_auc_pvals_maxT_scaled_subset <- ggplot(df_auc_stats_scaled_subset, 
+                             aes(x = AUC, y = -log10(p.value.maxT), 
+                                 col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (un-normalized)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+plt_auc_pvals_maxT_norm_scaled_subset <- ggplot(df_auc_stats_norm_scaled_subset, 
+                                         aes(x = AUC, y = -log10(p.value.maxT), col = stream)) +
+  geom_point() +
+  geom_hline(yintercept = -log10(0.05), col = "red") + 
+  facet_wrap(~stream, ncol = length(list_cluster_streams_ids),
+             scales = "free_x") +
+  coord_cartesian(ylim = c(0, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "Standardized AUC",
+       y = "MaxT p-value (-log10)",
+       title = "Enrichment curve AUCs (normalized to nk = 2)") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+pw_auc_pvals_maxT_scaled_subset <- (plt_auc_pvals_maxT_scaled_subset / plt_auc_pvals_maxT_norm_scaled_subset)
+
+outfile <- "cluster_streams_auc_pvals_maxT_scaled_subset.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(12, "in"),
+    height = unit(6, "in"))
+print(pw_auc_pvals_maxT_scaled_subset)
+invisible(dev.off())
+```
+
+MaxT doesn't seem to give us anything that FDR doesn't.
+
+#### Plot:
+
+```{r}
+plt_maxT_fdr <- ggplot(df_auc_stats_norm_scaled_subset,  
+       aes(x = -log10(p.value.maxT), y = -log10(q.value),
+           col = stream, group = stream)) + 
+         geom_point(size = 3) +
+  coord_equal(xlim = c(0, 3), ylim = c(0, 3)) + 
+  scale_x_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_y_continuous(breaks = c(0, 1.0, 1.3, 2, 3)) + 
+  scale_colour_manual(values = names(list_cluster_streams_ids), guide = "none") +
+  labs(x = "MaxT p-value (-log10)",
+       y = "FDR-adjusted p-value (-log10)",
+       title = "Comparison between MaxT and FDR-adjusted p-values\nfor pathway subset enrichment curve AUCs") + 
+  theme_bw() +
+  theme(panel.grid.minor = element_blank())
+
+outfile <- "cluster_streams_auc_scaled_subset_maxT_qvals.pdf"
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(6, "in"),
+    height = unit(6, "in"))
+print(plt_maxT_fdr)
+invisible(dev.off())
+```
+
+## Max enrichment in stream
+
+```{r}
+# Identify which columns belong to cluster stream
+idx_cluster_stream <- colnames(mat_E_all) %in% cluster_group_ids
+
+# Compute max E across stream for each pathway
+cluster_stream_max_E <- suppressWarnings(
+  apply(mat_E_all[,idx_cluster_stream], MARGIN = 1, FUN = max, na.rm = TRUE)
+)
+
+# For each permutation, compute max E across stream
+B <- dim(samples_batch)[3]
+mat_max_E_nulls <- matrix(data = 0, nrow = nrow(samples_batch), ncol = B)
+for (b in 1:B) {
+  mat_max_E_nulls[,b] <- suppressWarnings(
+    apply(samples_batch[,idx_cluster_stream, b], MARGIN = 1, 
+          FUN = max, na.rm = TRUE)
+  )
+}
+
+# Identify pathways with complete enrichment
+idx_complete <- complete.cases(mat_E_all)
+
+# Identify pathways whose permutations aren't all null
+idx_all_perms_null <- rowSums(mat_max_E_nulls) < 1E-10
+
+# Combine all pathway filters
+idx <- idx_pathways & idx_complete & !idx_all_perms_null
+
+# Filter true values for pathways
+cluster_stream_max_E <- cluster_stream_max_E[idx]
+
+# Filter permutation values for pathways
+mat_max_E_nulls <- mat_max_E_nulls[idx,]
+rownames(mat_max_E_nulls) <- rownames(mat_E_all)[idx]
+colnames(mat_max_E_nulls) <- paste0("X", 1:ncol(mat_max_E_nulls))
+
+# Compute permutation-based p-values
+cluster_stream_max_E_pvals <- compute_empirical_pvalues(x = cluster_stream_max_E, 
+                                                        samples = mat_max_E_nulls)
+
+# Compute maxT p-values
+cluster_stream_max_E_pvals_maxT <- compute_maxT_pvalues(x = cluster_stream_max_E,
+                                                        samples = mat_max_E_nulls)
+
+# Combine stats
+df_cluster_stream_max_E <- cluster_stream_max_E |> 
+  enframe(name = "ID", value = "E_max") |> 
+  inner_join(cluster_stream_max_E_pvals |> 
+               enframe(name = "ID", value = "p.value"), 
+             by = "ID") |> 
+  inner_join(cluster_stream_max_E_pvals_maxT |> 
+               enframe(name = "ID", value = "p.value.maxT"), 
+             by = "ID") 
+
+# Compute FDR q-values
+df_cluster_stream_max_E <- df_cluster_stream_max_E |>
+  mutate(q.value = p.adjust(p.value, method = "fdr"))
+```
+
+```{r}
+idx_subset <- rownames(mat_max_E_nulls) %in% df_pathway_subset$ID
+
+df_cluster_stream_max_E_subset <- df_cluster_stream_max_E |> 
+  semi_join(df_pathway_subset, by = "ID") |> 
+  select(ID, E_max, p.value) |> 
+  left_join(compute_maxT_pvalues(x = cluster_stream_max_E[idx_subset],
+                                 samples = mat_max_E_nulls[idx_subset,]) |> 
+              enframe(name = "ID", value = "p.value.maxT"),
+            by = "ID") |> 
+  mutate(q.value = p.adjust(p.value, method = "fdr"))  
+```
+
+```{r}
+xlims <- c(0, 120)
+ylims <- c(0, 3)
+
+plt_max_E <- df_cluster_stream_max_E |> 
+  mutate(significant = q.value < 0.05 | p.value.maxT < 0.05) |> 
+  ggplot(aes(x = E_max, y = -log10(p.value), fill = significant)) + 
+  geom_point(shape = 21) +
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(xlim = xlims, ylim = ylims) +  
+  scale_x_continuous(breaks = seq(0, 200, by = 10)) + 
+  scale_fill_manual(values = c("grey70", stream_colour), guide = "none") +
+  labs(x = "Maximum fold enrichment",
+       y = "-log10(p)",
+       title = "All pathways") +
+  theme_bw()
+
+plt_max_E_subset <- df_cluster_stream_max_E_subset |> 
+  mutate(significant = q.value < 0.05 | p.value.maxT < 0.05) |> 
+  ggplot(aes(x = E_max, y = -log10(p.value), fill = significant)) + 
+  geom_point(shape = 21, size = 2.0) +
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(xlim = xlims, ylim = ylims) + 
+  scale_x_continuous(breaks = seq(0, 200, by = 10)) + 
+  scale_fill_manual(values = c("grey70", stream_colour), guide = "none") +
+  labs(x = "Maximum fold enrichment",
+       y = "-log10(p)",
+       title = "PCA subset") +
+  theme_bw()
+
+patchwork_max_E <- (plt_max_E / plt_max_E_subset) +
+  plot_annotation(title = "Synaptic-immune cluster stream maximum enrichment")
+
+outfile <- paste0("cluster_stream_", stream_colour, "_max_E.pdf")
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(6, "in"),
+    height = unit(6, "in"))
+print(patchwork_max_E)
+invisible(dev.off())
+```
+
+```{r}
+df_cluster_stream_max_E_subset |> 
+  arrange(p.value)
+```
+
+## Mean enrichment in stream
+
+```{r}
+# Identify which columns belong to cluster stream
+idx_cluster_stream <- colnames(mat_E_all) %in% cluster_group_ids
+
+# Compute max E across stream for each pathway
+cluster_stream_mean_E <- suppressWarnings(
+  apply(mat_E_all[,idx_cluster_stream], MARGIN = 1, FUN = mean, na.rm = TRUE)
+)
+
+# For each permutation, compute max E across stream
+B <- dim(samples_batch)[3]
+mat_mean_E_nulls <- matrix(data = 0, nrow = nrow(samples_batch), ncol = B)
+for (b in 1:B) {
+  mat_mean_E_nulls[,b] <- suppressWarnings(
+    apply(samples_batch[,idx_cluster_stream, b], MARGIN = 1, 
+          FUN = mean, na.rm = TRUE)
+  )
+}
+
+# Identify pathways with complete enrichment
+idx_complete <- complete.cases(mat_E_all)
+
+# Identify pathways whose permutations aren't all null
+idx_all_perms_null <- rowSums(mat_mean_E_nulls) < 1E-10
+
+# Combine all pathway filters
+idx <- idx_pathways & idx_complete & !idx_all_perms_null
+
+# Filter true values for pathways
+cluster_stream_mean_E <- cluster_stream_mean_E[idx]
+
+# Filter permutation values for pathways
+mat_mean_E_nulls <- mat_mean_E_nulls[idx,]
+rownames(mat_mean_E_nulls) <- rownames(mat_E_all)[idx]
+colnames(mat_mean_E_nulls) <- paste0("X", 1:ncol(mat_mean_E_nulls))
+
+# Compute permutation-based p-values
+cluster_stream_mean_E_pvals <- compute_empirical_pvalues(x = cluster_stream_mean_E, 
+                                                        samples = mat_mean_E_nulls)
+
+# Compute maxT p-values
+cluster_stream_mean_E_pvals_maxT <- compute_maxT_pvalues(x = cluster_stream_mean_E,
+                                                        samples = mat_mean_E_nulls)
+
+# Combine stats
+df_cluster_stream_mean_E <- cluster_stream_mean_E |> 
+  enframe(name = "ID", value = "E_mean") |> 
+  inner_join(cluster_stream_mean_E_pvals |> 
+               enframe(name = "ID", value = "p.value"), 
+             by = "ID") |> 
+  inner_join(cluster_stream_mean_E_pvals_maxT |> 
+               enframe(name = "ID", value = "p.value.maxT"), 
+             by = "ID") 
+
+# Compute FDR q-values
+df_cluster_stream_mean_E <- df_cluster_stream_mean_E |>
+  mutate(q.value = p.adjust(p.value, method = "fdr"))
+```
+
+```{r}
+idx_subset <- rownames(mat_mean_E_nulls) %in% df_pathway_subset$ID
+
+df_cluster_stream_mean_E_subset <- df_cluster_stream_mean_E |> 
+  semi_join(df_pathway_subset, by = "ID") |> 
+  select(ID, E_mean, p.value) |> 
+  left_join(compute_maxT_pvalues(x = cluster_stream_mean_E[idx_subset],
+                                 samples = mat_mean_E_nulls[idx_subset,]) |> 
+              enframe(name = "ID", value = "p.value.maxT"),
+            by = "ID") |> 
+  mutate(q.value = p.adjust(p.value, method = "fdr"))  
+```
+
+```{r}
+xlims <- c(0, 65)
+ylims <- c(0, 3)
+
+plt_mean_E <- df_cluster_stream_mean_E |> 
+  mutate(significant = q.value < 0.05 | p.value.maxT < 0.05) |> 
+  ggplot(aes(x = E_mean, y = -log10(p.value), fill = significant)) + 
+  geom_point(shape = 21) +
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(xlim = xlims, ylim = ylims) +  
+  scale_x_continuous(breaks = seq(0, 200, by = 10)) + 
+  scale_fill_manual(values = c("grey70", stream_colour), guide = "none") +
+  labs(x = "Mean fold enrichment",
+       y = "-log10(p)",
+       title = "All pathways") +
+  theme_bw()
+
+plt_mean_E_subset <- df_cluster_stream_mean_E_subset |> 
+  mutate(significant = q.value < 0.05 | p.value.maxT < 0.05) |> 
+  ggplot(aes(x = E_mean, y = -log10(p.value), fill = significant)) + 
+  geom_point(shape = 21, size = 2.0) +
+  geom_hline(yintercept = -log10(0.05), col = "red") +
+  coord_cartesian(xlim = xlims, ylim = ylims) + 
+  scale_x_continuous(breaks = seq(0, 200, by = 10)) + 
+  scale_fill_manual(values = c("grey70", stream_colour), guide = "none") +
+  labs(x = "Mean fold enrichment",
+       y = "-log10(p)",
+       title = "PCA subset") +
+  theme_bw()
+
+patchwork_mean_E <- (plt_mean_E / plt_mean_E_subset) +
+  plot_annotation(title = "Synaptic-immune cluster stream maximum enrichment")
+
+outfile <- paste0("cluster_stream_", stream_colour, "_mean_E.pdf")
+outfile <- file.path(output_dir, outfile)
+pdf(file = outfile,
+    width = unit(6, "in"),
+    height = unit(6, "in"))
+print(patchwork_mean_E)
+invisible(dev.off())
+```
+
+```{r}
+df_cluster_stream_mean_E_subset |> 
+  arrange(p.value)
+```
+
+# Anatomical segregation of pathways
+
+```{r}
+idx_complete <- complete.cases(mat_E_all)
+idx_pathways_keep <- rownames(mat_E_all) %in% pathway_ids_keep
+idx_pathways <- idx_complete & idx_pathways_keep
+
+mat_E <- mat_E_all[idx_pathways,]
+
+mat_E <- mat_E[rowSums(mat_E) > 0,]
+
+df_E <- mat_E |> 
+  as_tibble(rownames = "ID") |> 
+  pivot_longer(cols = -ID, names_to = "cluster_id", values_to = "E")
+
+ggplot(df_E, aes(x = E)) + 
+  geom_histogram(binwidth = 2) +
+  coord_cartesian(ylim = c(0, 4000))
+```
+
+```{r}
+# Get complete cases
+idx_complete <- complete.cases(mat_E)
+mat_E_complete <- mat_E[idx_complete,]
+
+batch_file <- df_permutation_files$file[1]
+
+# Import permutations enrichment values
+samples_batch <- simplify2array(
+  map(.x = readRDS(file = batch_file), 
+      .f = function(x){x$result$enrichment})
+)
+gc()
+
+idx_pathways <- rownames(samples_batch) %in% pathway_ids_keep
+samples_batch <- samples_batch[idx_pathways,,]
+
+samples_batch <- samples_batch[idx_complete,,]
+```
+
+## PCA
+
+```{r}
+n_components <- 2
+
+mat_pca_in <- scale(t(mat_E))
+
+idx_drop <- colSums(is.na(mat_pca_in)) == nrow(mat_pca_in)
+mat_pca_in <- mat_pca_in[,!idx_drop]
+
+pca_results <- prcomp(x = mat_pca_in)
+
+df_pca <- pca_results$x[,1:n_components] |> 
+  as_tibble(rownames = "cluster_id")
+
+cluster_group_colours <- df_mouse_cluster_labels |> 
+  pull(colour) |> 
+  unique() 
+
+df_pca <- df_pca |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours))
+
+set.seed(123)
+ggplot(df_pca, aes(x = PC1, y = PC2, fill = colour)) + 
+  geom_point(shape = 21, size = 3,
+             position = position_jitter(width = 2, height = 2)) +
+  scale_fill_manual(values = cluster_group_colours) +
+  coord_cartesian(xlim = c(-20, 40), ylim = c(-40, 40)) + 
+  theme_bw()
+```
+
+```{r}
+idx_andr <- colnames(mat_E) %in% list_cluster_streams_ids$sienna2[-1:-2]
+mat_E_no_andr <- mat_E[,!idx_andr]
+
+pca_results <- prcomp(x = scale(t(mat_E_no_andr)))
+
+df_pca <- pca_results$x[,1:n_components] |> 
+  as_tibble(rownames = "cluster_id")
+
+cluster_group_colours_no_andr <- df_mouse_cluster_labels |> 
+  filter(colour != "sienna2") |> 
+  pull(colour) |> 
+  unique() 
+
+df_pca <- df_pca |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours_no_andr))
+
+set.seed(123)
+ggplot(df_pca, aes(x = PC1, y = PC2, fill = colour)) + 
+  geom_point(shape = 21, size = 3,
+             position = position_jitter(width = 2, height = 2)) +
+  scale_fill_manual(values = cluster_group_colours_no_andr) +
+  # coord_cartesian(xlim = c(-20, 40), ylim = c(-40, 40)) + 
+  theme_bw()
+```
+
+```{r}
+B <- 1000
+
+list_pca_permutations <- vector(mode = "list", length = B)
+for (b in 1:B) {
+
+mat_pca_in_b <- scale(t(samples_batch[,,b]))
+mat_pca_in_b <- mat_pca_in_b[,!idx_drop]
+
+mat_pca_b <- mat_pca_in_b %*% pca_results$rotation[, 1:n_components]
+
+df_pca_b <- mat_pca_b |> 
+  as_tibble(rownames = "cluster_id") |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours)) |> 
+  mutate(seed = b)
+
+list_pca_permutations[[b]] <- df_pca_b
+
+}
+
+df_pca_permutations <- bind_rows(list_pca_permutations)
+```
+
+```{r}
+set.seed(123)
+ggplot(df_pca_permutations, 
+       aes(x = PC1, y = PC2,
+           fill = colour)) + 
+  geom_point(shape = 21, size = 3,
+             position = position_jitter(width = 2, height = 2),
+             # fill = cluster_colour_select,
+             alpha = 0.6) +
+  facet_wrap(~colour, ncol = 5, nrow = 2) +
+  scale_fill_manual(values = cluster_group_colours, guide = "none") +
+  coord_cartesian(xlim = c(-40, 40), ylim = c(-40, 40)) + 
+  theme_bw()
+```
+
+```{r}
+list_pca_permutations_variance <- vector(mode = "list", length = B)
+for (b in 1:B) {
+
+mat_pca_in_b <- scale(t(samples_batch[,,b]))
+mat_pca_in_b <- mat_pca_in_b[,!idx_drop]
+
+pca_results_b <- prcomp(x = mat_pca_in_b)
+
+pca_var <- (pca_results_b$sdev^2)/sum(pca_results_b$sdev^2)
+
+list_pca_permutations_variance[[b]] <- tibble(component = 1:length(pca_var),
+                                              var_explained = pca_var,
+                                              var_cumulative = cumsum(pca_var),
+                                              seed = b)
+
+}
+
+df_pca_permutations_var <- bind_rows(list_pca_permutations_variance)
+```
+
+```{r}
+df_pca_var_true <- tibble(component = 1:length(variance_true),
+                          var_explained = pca_results$sdev^2/sum(pca_results$sdev^2),
+                          dataset = "true") |> 
+  mutate(var_cumulative = cumsum(var_explained))
+```
+
+```{r}
+df_pca_var_explained <- bind_rows(df_pca_var_true |> 
+                                    mutate(seed = 1001),
+                                  df_pca_permutations_var |> 
+                                    mutate(dataset = "permutation"))
+
+
+ggplot(df_pca_var_explained, 
+       aes(x = component, y = var_explained, 
+           group = seed, 
+           linewidth = dataset, 
+           alpha = dataset,
+           col = dataset)) +
+  geom_line() + 
+  coord_cartesian(xlim = c(0, 30)) + 
+  scale_colour_manual(values = c("grey50", "red")) + 
+  scale_linewidth_manual(values = c(0.1, 0.5)) + 
+  scale_alpha_manual(values = c(0.1, 1.0)) + 
+  theme_bw()
+```
+
+```{r}
+df_pca_var_mean <- bind_rows(
+  df_pca_var_true, 
+  df_pca_permutations_var |> 
+    group_by(component) |> 
+    summarise(var_explained = mean(var_explained)) |> 
+    ungroup() |> 
+    mutate(dataset = "permutation")
+)
+
+ggplot(df_pca_var_mean, 
+       aes(x = component, y = var_explained, group = dataset, col = dataset)) + 
+  geom_line() +
+  geom_point() + 
+  coord_cartesian(xlim = c(0, 25)) +
+  scale_colour_manual(values = c("grey70", "red")) + 
+  theme_bw()
+```
+
+```{r}
+df_enrichment 
+```
+
+## UMAP analysis
+
+```{r}
+# Get complete cases
+idx_complete <- complete.cases(mat_E)
+ 
+# Run UMAP
+set.seed(123)
+umap_out <- uwot::umap2(X = t(mat_E[idx_complete,]), ret_model = TRUE)
+colnames(umap_out$embedding) <- paste0("U", 1:2)
+
+# Convert to data frame and add grouping information
+df_umap <- as_tibble(umap_out$embedding, rownames = "cluster_id") |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id")
+
+cluster_group_colours <- df_umap |> 
+  pull(colour) |> 
+  unique() 
+
+df_umap <- df_umap |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours))
+
+ggplot(df_umap, aes(x = U1, y = U2, fill = colour)) + 
+  geom_point(shape = 21, size = 3, col = "grey50") +
+  scale_fill_manual(values = cluster_group_colours, guide = "none") +
+  coord_cartesian(xlim = c(-4, 6), ylim = c(-5, 4)) + 
+  theme_bw()
+```
+
+```{r}
+set.seed(123)
+umap_test <- uwot::umap_transform(X = t(mat_E[idx_complete,]), model = umap_out)
+colnames(umap_test) <- paste0("U", 1:2)
+
+# Convert to data frame and add grouping information
+df_umap_test <- as_tibble(umap_test, rownames = "cluster_id") |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id") |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours)) 
+
+df_umap_test <- 
+  bind_rows(
+    df_umap_test |> 
+      mutate(dataset = "test"),
+    df_umap |> 
+      mutate(dataset = "true")
+  )
+
+
+ggplot(df_umap_test, 
+       aes(x = U1, y = U2, 
+           fill = colour, shape = dataset,
+           alpha = dataset)) + 
+  geom_point(size = 3, col = "grey50") +
+  scale_fill_manual(values = cluster_group_colours, guide = "none") +
+  scale_shape_manual(values = c(23, 21)) + 
+  scale_alpha_manual(values = c(0.3, 1.0)) + 
+  coord_cartesian(xlim = c(-4, 6), ylim = c(-5, 4)) + 
+  theme_bw()
+```
+
+```{r}
+cluster_enrichment_dist <- dist(x = umap_out$embedding)
+
+df_cluster_enrichment_dist <- tibble(x = as.numeric(cluster_enrichment_dist))
+
+ggplot(df_cluster_enrichment_dist, aes(x = x, after_stat(density))) + 
+  geom_histogram()
+```
+
+```{r}
+n_permutations <- 1000
+
+list_samples_umap <- vector(mode = "list", length = n_permutations)
+mat_samples_umap_dist <- matrix(data = 0, nrow = nrow(df_cluster_enrichment_dist), ncol = n_permutations)
+for (b in 1:n_permutations) {
+
+set.seed(123)
+umap_sample <- uwot::umap_transform(X = t(samples_batch[,,b]), model = umap_out)
+colnames(umap_sample) <- paste0("U", 1:2)
+
+list_samples_umap[[b]] <- umap_sample |> 
+  as_tibble(rownames = "cluster_id") |> 
+  mutate(seed = b)
+
+mat_samples_umap_dist[,b] <- as.numeric(dist(x = umap_sample))
+
+}
+```
+
+```{r}
+df_samples_umap <- bind_rows(list_samples_umap)
+
+df_samples_umap <- df_samples_umap |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id")
+
+df_samples_umap <- df_samples_umap |> 
+  separate(col = "cluster_id", into = c("nk", "k"), sep = "-", remove = FALSE) |> 
+  mutate(nk = as.integer(nk), k = as.integer(k))
+
+ggplot(df_samples_umap, aes(x = U1, y = U2)) + 
+  geom_point(alpha = 0.05) +
+  geom_point(data = df_umap, mapping = aes(fill = colour), 
+             shape = 21, size = 3, col = "grey50") + 
+  scale_fill_manual(values = group_colours) +
+  coord_cartesian(xlim = c(-4, 6), ylim = c(-5, 4)) + 
+  theme_bw()
+```
+
+```{r}
+
+
+
+dim(samples_batch[,,1])
+```
+
+```{r}
+# Get complete cases
+idx_complete <- complete.cases(mat_E)
+ 
+# Run UMAP
+set.seed(123)
+umap_out <- uwot::umap2(X = t(mat_E[idx_complete,]), ret_model = TRUE)
+colnames(umap_out$embedding) <- paste0("U", 1:2)
+
+# Convert to data frame and add grouping information
+df_umap <- as_tibble(umap_out$embedding, rownames = "cluster_id") |> 
+  left_join(df_mouse_cluster_labels, by = "cluster_id")
+
+cluster_group_colours <- df_umap |> 
+  pull(colour) |> 
+  unique() 
+
+df_umap <- df_umap |> 
+  mutate(colour = factor(colour, levels = cluster_group_colours))
+
+ggplot(df_umap, aes(x = U1, y = U2, fill = colour)) + 
+  geom_point(shape = 21, size = 3, col = "grey50") +
+  scale_fill_manual(values = cluster_group_colours, guide = "none") +
+  coord_cartesian(xlim = c(-4, 6), ylim = c(-5, 4)) + 
+  theme_bw()
+```
