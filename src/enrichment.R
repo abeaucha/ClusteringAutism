@@ -273,11 +273,18 @@ importMsigDBGMT <- function(file) {
 }
 
 
-HGtest <- function(fg, bg, mset, qval = 0.05, cols = "Title", nodups = TRUE) {
-  if (nodups) {
-    fg <- fg[!duplicated(fg)]
-    bg <- bg[!duplicated(bg)]
-  }
+#' Run hypergeometric test
+#'
+#' @param fg (character vector) Target gene set
+#' @param bg (character vector) Background gene set
+#' @param mset (list) Reactome gene-to-pathway modules
+#'
+#' @returns (tibble)
+HGtest <- function(fg, bg, mset) {
+
+  # Remove duplicates
+  fg <- fg[!duplicated(fg)]
+  bg <- bg[!duplicated(bg)]
 
   if (is.null(bg)) {
     warning("No genes in bg match any of the genes in the GENES")
@@ -327,7 +334,7 @@ HGtest <- function(fg, bg, mset, qval = 0.05, cols = "Title", nodups = TRUE) {
 #'
 #' @param target (character vector) Target set of genes
 #' @param background (character vector) Background set of genes
-#' @param modules (character scalar) File (.gmt) containing the pathway modules
+#' @param modules (list) Reactome gene-to-pathway modules
 #'
 #' @returns (data.frame, tbl) Enrichment data frame
 gene_set_enrichment <- function(
@@ -362,17 +369,21 @@ get_module_sizes <- function(
 
 
 
+
 #' Compute Reactome pathway enrichment for all clusters
 #'
-#' @param clusters 
-#' @param gene_network 
-#' @param background_set 
-#' @param modules 
-#' @param string_score 
-#' @param nk_max 
-#' @param permute 
-#' @param seed 
-#' @param equal_clusters
+#' @param clusters (tibble) Cluster labels for all models across all clustering
+#' solutions
+#' @param gene_network (tibble) Gene interaction network
+#' @param background_set (character vector) Human gene names for the background 
+#' set
+#' @param modules (list) Reactome gene-to-pathway modules
+#' @param string_score (numeric scalar) StringDB gene score
+#' @param nk_max (numeric scalar) Highest cluster solution to evaluate
+#' @param permute (logical scalar) Option to permute clusters before enrichment
+#' @param seed (numeric scalar) Random seed for permutation
+#' @param equal_clusters (logical scalar) Option to sample models into clusters 
+#' of equal size for enrichment permutation
 #'
 #' @returns
 compute_cluster_enrichment <- function(
@@ -420,7 +431,7 @@ compute_cluster_enrichment <- function(
   # Iterate over cluster solutions
   nk_range <- 2:nk_max
   list_enrichment <- vector(mode = "list", length = length(nk_range))
-  for (l in 1:length(nk_range)) {
+  for (l in seq_along(nk_range)) {
     
     # Extract current nk
     nk <- nk_range[l]
@@ -437,7 +448,7 @@ compute_cluster_enrichment <- function(
     
     # Iterate over clusters in solution
     list_enrichment[[l]] <- vector(mode = "list", length = length(k_range))
-    for (ll in 1:length(k_range)) {
+    for (ll in seq_along(k_range)) {
       
       # Select current k
       k <- k_range[ll]
