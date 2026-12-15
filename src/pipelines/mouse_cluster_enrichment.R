@@ -38,15 +38,15 @@ option_list <- list(
     default = "data/enrichment/Human_Reactome_June_01_2025_symbol.gmt"
   ),
   make_option(
-    "--models", 
+    "--models",
     type = "character",
     default = "model_names.csv"
   ),
   make_option(
-    "--gene-score", 
+    "--gene-score",
     type = "numeric",
     default = 950
-    ),
+  ),
   make_option(
     "--export-gene-network",
     type = "character",
@@ -106,11 +106,22 @@ cluster_resolution <- params[["cluster_resolution"]]
 cluster_resolution <- sprintf("%.1f", cluster_resolution)
 
 # Output directory
-output_dir <- file.path(pipeline_dir, "enrichment", "StringDB_12.0_Bader_2025", args[["gene-score"]])
-if (!dir.exists(output_dir)) {dir.create(output_dir, recursive = TRUE)}
+output_dir <- file.path(
+  pipeline_dir,
+  "enrichment",
+  "StringDB_12.0_Bader_2025",
+  args[["gene-score"]]
+)
+if (!dir.exists(output_dir)) {
+  dir.create(output_dir, recursive = TRUE)
+}
 
 # Cluster directory path
-clusters_dir <- file.path(pipeline_dir, "clusters", paste0("resolution_", cluster_resolution))
+clusters_dir <- file.path(
+  pipeline_dir,
+  "clusters",
+  paste0("resolution_", cluster_resolution)
+)
 
 # Import clusters
 clusters_file <- file.path(clusters_dir, "clusters.csv")
@@ -139,43 +150,50 @@ gene_network <- build_gene_interaction_network(
 
 # Build data frame of human homologs for all target genes
 gene_network_hom <- fetch_gene_homologs(
-  genes = unique(c(gene_network[["gene_A"]], 
-                   gene_network[["gene_B"]])), 
+  genes = unique(c(gene_network[["gene_A"]], gene_network[["gene_B"]])),
   species = "mouse"
 )
 
 # Get human gene homologues for gene network
-gene_network <- gene_network |> 
-  left_join(select(gene_network_hom, GeneInput, GeneHuman),
-            by = c("gene_A" = "GeneInput"), 
-            relationship = "many-to-many") |> 
-  select(-gene_A) |> 
-  rename(gene_A = GeneHuman) |> 
-  left_join(select(gene_network_hom, GeneInput, GeneHuman),
-            by = c("gene_B" = "GeneInput"),
-            relationship = "many-to-many") |> 
-  select(-gene_B) |> 
+gene_network <- gene_network |>
+  left_join(
+    select(gene_network_hom, GeneInput, GeneHuman),
+    by = c("gene_A" = "GeneInput"),
+    relationship = "many-to-many"
+  ) |>
+  select(-gene_A) |>
+  rename(gene_A = GeneHuman) |>
+  left_join(
+    select(gene_network_hom, GeneInput, GeneHuman),
+    by = c("gene_B" = "GeneInput"),
+    relationship = "many-to-many"
+  ) |>
+  select(-gene_B) |>
   rename(gene_B = GeneHuman)
 
 # Construct background set of genes
 message("Building background gene set ...")
 if (is.null(args[["background-file"]])) {
-  background_set <- c() 
+  background_set <- c()
 } else {
-  background_set <- read_csv(file = args[["background-file"]], 
-                             show_col_types = FALSE) |>
+  background_set <- read_csv(
+    file = args[["background-file"]],
+    show_col_types = FALSE
+  ) |>
     pull(msg.genes.acronym) |>
-    as.character() |> 
-    unique() |> 
-    fetch_gene_homologs(species = "mouse") |> 
-    filter(!is.na(GeneHuman)) |> 
+    as.character() |>
+    unique() |>
+    fetch_gene_homologs(species = "mouse") |>
+    filter(!is.na(GeneHuman)) |>
     pull(GeneHuman)
 }
 
 # Generate the full background set by adding the gene network
-background_set <- unique(c(background_set, 
-                           gene_network$gene_A, 
-                           gene_network$gene_B))
+background_set <- unique(c(
+  background_set,
+  gene_network$gene_A,
+  gene_network$gene_B
+))
 
 # Export gene network if requested
 if (args[["export-gene-network"]] == "true") {
@@ -185,12 +203,14 @@ if (args[["export-gene-network"]] == "true") {
 }
 
 # Evaluate cluster enrichment analysis
-enrichment <- compute_cluster_enrichment(clusters = clusters,
-                                         gene_network = gene_network,
-                                         background_set = background_set,
-                                         modules = modules,
-                                         string_score = args[["gene-score"]],
-                                         nk_max = nk_max)
+enrichment <- compute_cluster_enrichment(
+  clusters = clusters,
+  gene_network = gene_network,
+  background_set = background_set,
+  modules = modules,
+  string_score = args[["gene-score"]],
+  nk_max = nk_max
+)
 
 # Export enrichment data
 outfile <- "cluster_pathway_enrichment.csv"
