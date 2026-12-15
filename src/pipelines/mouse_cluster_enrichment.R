@@ -72,15 +72,15 @@ source(file.path(SRCPATH, "enrichment.R"))
 # Parse command line args
 args <- parse_args(OptionParser(option_list = option_list))
 
-args <- list(
-  "pipeline-dir" = "data/mouse/derivatives/v3/",
-  "params-id" = "107",
-  "modules-file" = "data/enrichment/Human_Reactome_June_01_2025_symbol.gmt",
-  "models" = "model_names.csv",
-  "gene-score" = 950,
-  "export-gene-network" = "true"
-)
-args[["background-file"]] <- "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
+# args <- list(
+#   "pipeline-dir" = "data/mouse/derivatives/v3/",
+#   "params-id" = "107",
+#   "modules-file" = "data/enrichment/Human_Reactome_June_01_2025_symbol.gmt",
+#   "models" = "model_names.csv",
+#   "gene-score" = 950,
+#   "export-gene-network" = "true"
+# )
+# args[["background-file"]] <- "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
 
 pipeline_dir <- args[["pipeline-dir"]]
 
