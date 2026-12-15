@@ -17,6 +17,7 @@ for seed_start in $(seq 1 "$batch_size" "$((B - batch_size + 1))"); do
 
     echo "Starting permutation batch at seed $seed_start"
 
+   # Pipeline with String-augmented gene network as background set
    # permute_mouse_cluster_enrichment.r \
    #     --pipeline-dir "$PROJECTPATH/data/mouse/derivatives/v3/" \
    #     --params-id 107 \
@@ -27,6 +28,7 @@ for seed_start in $(seq 1 "$batch_size" "$((B - batch_size + 1))"); do
    #     --n-permutations "$batch_size" \
    #     --n-workers 32
        
+       # Pipeline with full protein-coding set as background set
      permute_mouse_cluster_enrichment.r \
        --pipeline-dir "$PROJECTPATH/data/mouse/derivatives/v3/" \
        --params-id 107 \
