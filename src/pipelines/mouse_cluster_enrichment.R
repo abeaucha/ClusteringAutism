@@ -72,15 +72,15 @@ source(file.path(SRCPATH, "enrichment.R"))
 # Parse command line args
 args <- parse_args(OptionParser(option_list = option_list))
 
-# args <- list(
-#   "pipeline-dir" = "data/mouse/derivatives/v3/",
-#   "params-id" = "107",
-#   "modules-file" = "data/enrichment/Human_Reactome_June_01_2025_symbol.gmt",
-#   "models" = "model_names.csv",
-#   "gene-score" = 950,
-#   "export-gene-network" = "true"
-# )
-# args[["background-file"]] <- "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
+args <- list(
+  "pipeline-dir" = "data/mouse/derivatives/v3/",
+  "params-id" = "107",
+  "modules-file" = "data/enrichment/Human_Reactome_June_01_2025_symbol.gmt",
+  "models" = "model_names.csv",
+  "gene-score" = 950,
+  "export-gene-network" = "true"
+)
+args[["background-file"]] <- "data/enrichment/sagittal_gene_table_normalized_filtered.csv"
 
 pipeline_dir <- args[["pipeline-dir"]]
 
@@ -160,8 +160,7 @@ gene_network <- gene_network |>
 # Construct background set of genes
 message("Building background gene set ...")
 if (is.null(args[["background-file"]])) {
-  background_set <- unique(c(gene_network$gene_A, 
-                             gene_network$gene_B))
+  background_set <- c() 
 } else {
   background_set <- read_csv(file = args[["background-file"]], 
                              show_col_types = FALSE) |>
@@ -172,6 +171,11 @@ if (is.null(args[["background-file"]])) {
     filter(!is.na(GeneHuman)) |> 
     pull(GeneHuman)
 }
+
+# Generate the full background set by adding the gene network
+background_set <- unique(c(background_set, 
+                           gene_network$gene_A, 
+                           gene_network$gene_B))
 
 # Export gene network if requested
 if (args[["export-gene-network"]] == "true") {
