@@ -263,15 +263,21 @@ def human_signature(img, expr, mask, coords, signed = True, threshold = 'top_n',
     # Create a mask for voxels with microarray data
     vol = volumeFromFile(mask)
     microarray_mask = np.zeros(coords.shape[0], dtype = int)
+    n_outside = 0
     for i, row in coords.iterrows():
         coords_world = np.array([row['x'], row['y'], row['z']])
-        coords_voxel = vol.convertWorldToVoxel(coords_world)
-        coords_voxel = np.round(coords_voxel)
-        x = int(coords_voxel[0]) - 1
-        y = int(coords_voxel[1]) - 1
-        z = int(coords_voxel[2]) - 1
-        microarray_mask[i] = img_mask[x, y, z]
+        # Voxel indices in array order (z, y, x), counting from 0
+        idx = np.round(vol.convertWorldToVoxel(coords_world)).astype(int)
+        if np.any(idx < 0) or np.any(idx >= img_mask.shape):
+            # Outside the image volume: treat as unselected
+            microarray_mask[i] = 0
+            n_outside += 1
+        else:
+            microarray_mask[i] = img_mask[tuple(idx)]
     vol.closeVolume()
+    if n_outside > 0:
+        warn(f"{n_outside} of {coords.shape[0]} microarray samples fall outside "
+             "the image volume and were treated as unselected.")
 
     if signed:
         signature_pos = expr.loc[microarray_mask == 1].mean().to_numpy()

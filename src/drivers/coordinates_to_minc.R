@@ -77,13 +77,16 @@ world_to_voxel <- function(coords, template) {
     column_to_rownames("label") %>%
     as.matrix()
 
+  # Convert world coordinates to voxel coordinates
+  # Note: mincConvertWorldMatrix expects the coordinates to be in the order
+  # (x, y, z), but returns them in the order (z, y, x). 
   coords_voxel <- mincConvertWorldMatrix(
     world_matrix = t(coords),
     file = template,
     nearest_voxel = TRUE
   )
   coords_voxel <- t(coords_voxel)
-  colnames(coords_voxel) <- c("x", "y", "z")
+  colnames(coords_voxel) <- c("z", "y", "x")
   rownames(coords_voxel) <- rownames(coords)
 
   return(coords_voxel)
@@ -92,7 +95,7 @@ world_to_voxel <- function(coords, template) {
 
 #' Convert voxel coordinates to MINC image
 #'
-#' @param coords (matrix) Voxel coordinates
+#' @param coords (matrix) Voxel coordinates (z, y, x)
 #' @param template (character scalar) Path to the template image (.mnc)
 #' @param type (character scalar) Type of image to return
 #'
@@ -102,9 +105,10 @@ coords_to_img <- function(coords, template, type = "labels") {
 
   img <- array(data = 0, dim = dim(template))
   for (s in 1:nrow(coords)) {
-    i <- coords[s, 3]
-    j <- coords[s, 2]
-    k <- coords[s, 1]
+    # MINC voxel coordinates count from 0, R arrays from 1
+    i <- coords[s, 3] + 1
+    j <- coords[s, 2] + 1
+    k <- coords[s, 1] + 1
     if (type == "mask") {
       img[i, j, k] <- 1
     } else if (type == "labels") {
