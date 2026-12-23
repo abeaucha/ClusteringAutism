@@ -817,7 +817,7 @@ def permute_cluster_labels(cluster_file, outdir, npermutations = 100, start = 1,
 
         df_permute = df_clusters.copy()
         for col in cols:
-            k = df_clusters[col].to_numpy()
+            k = df_clusters[col].to_numpy(copy = True)
             k_vals, k_freq = np.unique(k, return_counts = True)
             k_lt_min = k_vals[k_freq < min_per_k]
             lt_min = np.isin(k, k_lt_min)

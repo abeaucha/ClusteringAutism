@@ -306,7 +306,7 @@ def permute_cluster_labels(clusters, outdir, n = 100, start = 1, ids = None,
         for col in cols:
 
             # Fetch cluster labels
-            k = df_clusters[col].to_numpy()
+            k = df_clusters[col].to_numpy(copy = True)
 
             # Identify clusters with fewer patients than the minimum specified
             k_vals, k_freq = np.unique(k, return_counts = True)
